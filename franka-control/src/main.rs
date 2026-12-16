@@ -32,22 +32,30 @@ fn read_state(robot: &mut FrankaEmika) -> RobotResult<franka_rust::types::robot_
 /// automatic error recovery before a control session starts. This sends no
 /// motion command; a robot already in Idle is left untouched.
 pub(crate) fn recover_if_needed(robot: &mut FrankaEmika) -> RobotResult<()> {
-    let before = robot.read_state()?;
-    if before.robot_mode == RobotMode::Idle {
-        return Ok(());
+    match robot.read_state() {
+        Ok(before) if before.robot_mode == RobotMode::Idle => return Ok(()),
+        Ok(before) => println!(
+            "robot_mode is {:?}: running automatic error recovery before start...",
+            before.robot_mode
+        ),
+        Err(error) => println!(
+            "robot state read reported {error:?}: running automatic error recovery before start..."
+        ),
     }
-    println!(
-        "robot_mode is {:?}: running automatic error recovery before start...",
-        before.robot_mode
-    );
-    robot.automatic_error_recovery()?;
+    // The recovery RPC can report the latched error even when it clears it;
+    // verify by re-reading state until the robot reports Idle.
+    let _ = robot.automatic_error_recovery();
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(100));
-        if robot.read_state()?.robot_mode == RobotMode::Idle {
-            println!("automatic error recovery complete: robot_mode Idle");
-            return Ok(());
+        if let Ok(state) = robot.read_state() {
+            if state.robot_mode == RobotMode::Idle {
+                println!("automatic error recovery complete: robot_mode Idle");
+                return Ok(());
+            }
         }
     }
+    let state = robot.read_state()?;
+    println!("automatic error recovery ended with robot_mode {:?}", state.robot_mode);
     Ok(())
 }
 

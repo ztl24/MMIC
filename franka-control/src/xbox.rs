@@ -61,6 +61,7 @@ struct PadControls {
     x: bool,
     a: bool,
     b: bool,
+    y: bool,
     lt: f64,
     rt: f64,
 }
@@ -109,7 +110,9 @@ impl XboxShared {
         buttons |= ((rt * 32767.0).round() as u32) << 17;
         if pad.connected { buttons |= 1; }
         if pad.x { buttons |= 2; }
-        let actions = (if pad.a { 1_u32 } else { 0 }) | (if pad.b { 2_u32 } else { 0 });
+        let actions = (if pad.a { 1_u32 } else { 0 })
+            | (if pad.b { 2_u32 } else { 0 })
+            | (if pad.y { 4_u32 } else { 0 });
         self.axes_bits.store(axes, Ordering::Relaxed);
         self.button_bits.store(buttons, Ordering::Relaxed);
         self.action_bits.store(actions, Ordering::Relaxed);
@@ -154,6 +157,7 @@ impl XboxShared {
             x: buttons & 2 != 0,
             a: actions & 1 != 0,
             b: actions & 2 != 0,
+            y: actions & 4 != 0,
             lt: ((buttons >> 2) & 0x7fff) as f64 / 32767.0,
             rt: ((buttons >> 17) & 0x7fff) as f64 / 32767.0,
         };
@@ -227,6 +231,8 @@ fn spawn_bridge(shared: Arc<XboxShared>) -> JoinHandle<()> {
 
 /// Commanded linear speed at full stick deflection (m/s). Edit to tune.
 const MAX_LINEAR_SPEED_M_S: f64 = 0.03;
+/// Commanded upward lift speed while holding Y (m/s). Edit to tune.
+const MAX_VERTICAL_SPEED_M_S: f64 = 0.03;
 /// Command-shaping slew rate for linear velocity (m/s^2).
 const MAX_LINEAR_ACCEL_M_S2: f64 = 0.15;
 /// Commanded angular speed at full deflection (°/s). Edit to tune.
@@ -428,7 +434,8 @@ pub fn run(ip: &str) -> RobotResult<()> {
     println!("Xbox controller: {}", xbox.controller_name());
     println!("LS up/down = forward/back (+/-base X), left/right = left/right (+/-base Y)");
     println!("RS up/down = positive/negative tool X rotation, left/right = positive/negative tool Y rotation");
-    println!("RT/LT = positive/negative tool Z rotation; X or Q/Esc/Ctrl+C = stop & exit");
+    println!("RT/LT = positive/negative tool Z rotation; Y (hold) = lift upward (+base Z)");
+    println!("X or Q/Esc/Ctrl+C = stop & exit");
     println!("A = record start + TCP forward, then ADVANCE; B = stop + close gripper + RETURN to start");
     println!(
         "linear {:.1} cm/s @ {:.0} cm/s^2, angular {:.0} deg/s @ {:.0} deg/s^2, deadzone {:.0}%",
@@ -484,6 +491,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
 
         let mut norm_x = 0.0_f64;
         let mut norm_y = 0.0_f64;
+        let mut lift_up = false;
         let mut tool_rot = [0.0_f64; 3];
         let mut target_linear = [0.0_f64; 3];
 
@@ -499,6 +507,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
                     && sry == 0.0
                     && !pad.a
                     && !pad.b
+                    && !pad.y
                     && pad.lt < TRIGGER_RELEASE_THRESHOLD
                     && pad.rt < TRIGGER_RELEASE_THRESHOLD;
                 if !armed {
@@ -524,6 +533,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
                     // SDL raw axes are positive toward down/right.
                     norm_x = -sly;
                     norm_y = -slx;
+                    lift_up = pad.y;
                     tool_rot = [-sry, srx, pad.rt - pad.lt];
                 }
             }
@@ -634,7 +644,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
                 if !finishing {
                     target_linear[0] = norm_x.clamp(-1.0, 1.0) * MAX_LINEAR_SPEED_M_S;
                     target_linear[1] = norm_y.clamp(-1.0, 1.0) * MAX_LINEAR_SPEED_M_S;
-                    target_linear[2] = 0.0;
+                    target_linear[2] = if lift_up { MAX_VERTICAL_SPEED_M_S } else { 0.0 };
                 }
             }
             AutoPhase::Advance => {
