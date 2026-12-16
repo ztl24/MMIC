@@ -1,0 +1,444 @@
+//! Direct Xbox controller Cartesian jogging for a Franka Panda through FCI.
+//!
+//! A Python/pygame sidecar reads the Bluetooth Xbox controller and emits raw
+//! JSON lines. The realtime control callback reads a lock-free copy of the
+//! latest stick/button state; there is no HTTP server or browser UI.
+
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use franka_rust::FrankaEmika;
+use robot_behavior::{Robot, RobotResult, behavior::*};
+use serde::Deserialize;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct PadSnapshot {
+    pub connected: bool,
+    pub name: String,
+    pub lx: f64,
+    pub ly: f64,
+    pub rx: f64,
+    pub ry: f64,
+    pub lt: f64,
+    pub rt: f64,
+    pub a: bool,
+    pub b: bool,
+    pub x: bool,
+    pub y: bool,
+    pub back: bool,
+    pub start: bool,
+    pub ls: bool,
+    pub rs: bool,
+    pub lb: bool,
+    pub rb: bool,
+    pub dpup: bool,
+    pub dpdown: bool,
+    pub dpleft: bool,
+    pub dpright: bool,
+    pub error: Option<String>,
+}
+
+/// Copy-only subset read by the realtime control callback.
+#[derive(Clone, Copy, Debug, Default)]
+struct PadControls {
+    lx: f64,
+    ly: f64,
+    rx: f64,
+    ry: f64,
+    x: bool,
+    lb: bool,
+    rb: bool,
+}
+
+struct XboxShared {
+    snapshot: RwLock<PadSnapshot>,
+    last_update_ms: AtomicU64,
+    /// Lock-free realtime copy: four SDL axes as i16 fixed point (LX, LY, RX,
+    /// RY), then connected/x/lb/rb flag bits. Read by the 1 kHz control loop
+    /// without locks or allocation.
+    axes_bits: AtomicU64,
+    button_bits: AtomicU32,
+}
+
+impl Default for XboxShared {
+    fn default() -> Self {
+        Self {
+            snapshot: RwLock::new(PadSnapshot::default()),
+            last_update_ms: AtomicU64::new(0),
+            axes_bits: AtomicU64::new(0),
+            button_bits: AtomicU32::new(0),
+        }
+    }
+}
+
+fn encode_axis(value: f64) -> u16 {
+    let clamped = if value.is_finite() { value.clamp(-1.0, 1.0) } else { 0.0 };
+    (clamped * 32767.0).round() as i16 as u16
+}
+
+fn decode_axis(bits: u64) -> f64 {
+    (bits as u16 as i16) as f64 / 32767.0
+}
+
+impl XboxShared {
+    fn publish(&self, pad: PadSnapshot, stamp: u64) {
+        let axes = (encode_axis(pad.lx) as u64)
+            | ((encode_axis(pad.ly) as u64) << 16)
+            | ((encode_axis(pad.rx) as u64) << 32)
+            | ((encode_axis(pad.ry) as u64) << 48);
+        let mut buttons = 0_u32;
+        if pad.connected { buttons |= 1; }
+        if pad.x { buttons |= 2; }
+        if pad.lb { buttons |= 4; }
+        if pad.rb { buttons |= 8; }
+        self.axes_bits.store(axes, Ordering::Relaxed);
+        self.button_bits.store(buttons, Ordering::Relaxed);
+        // Release publishes the lock-free copies and the snapshot together.
+        self.last_update_ms.store(stamp, Ordering::Release);
+    }
+
+    fn update(&self, pad: PadSnapshot) {
+        *self.snapshot.write().unwrap() = pad.clone();
+        self.publish(pad, now_ms());
+    }
+
+    fn mark_bridge_failure(&self, message: String) {
+        let name = self.snapshot.read().map(|guard| guard.name.clone()).unwrap_or_default();
+        let pad = PadSnapshot {
+            connected: false,
+            name,
+            error: Some(message),
+            ..PadSnapshot::default()
+        };
+        *self.snapshot.write().unwrap() = pad.clone();
+        self.publish(pad, now_ms());
+    }
+
+    /// Lock-free poll for the realtime callback. Returns the newest copy and
+    /// whether it is connected and fresh.
+    fn poll_controls(&self, max_age_ms: u64) -> (PadControls, bool) {
+        let stamp = self.last_update_ms.load(Ordering::Acquire);
+        if stamp == 0 {
+            return (PadControls::default(), false);
+        }
+        let axes = self.axes_bits.load(Ordering::Relaxed);
+        let buttons = self.button_bits.load(Ordering::Relaxed);
+        let age = now_ms().saturating_sub(stamp);
+        let connected = buttons & 1 != 0;
+        let pad = PadControls {
+            lx: decode_axis(axes),
+            ly: decode_axis(axes >> 16),
+            rx: decode_axis(axes >> 32),
+            ry: decode_axis(axes >> 48),
+            x: buttons & 2 != 0,
+            lb: buttons & 4 != 0,
+            rb: buttons & 8 != 0,
+        };
+        (pad, connected && age <= max_age_ms)
+    }
+
+    fn controller_name(&self) -> String {
+        self.snapshot
+            .read()
+            .map(|guard| guard.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn bridge_error(&self) -> Option<String> {
+        self.snapshot
+            .read()
+            .ok()
+            .and_then(|guard| guard.error.clone())
+    }
+}
+
+fn spawn_bridge(shared: Arc<XboxShared>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::c_void;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThread() -> *mut c_void;
+                fn SetThreadPriority(handle: *mut c_void, level: i32) -> i32;
+            }
+            // Keep the pipe reader below the realtime control thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), -2); } // THREAD_PRIORITY_LOWEST
+        }
+        let python = std::env::var("FRANKA_PYTHON").unwrap_or_else(|_| "python".to_string());
+        let mut command = Command::new(&python);
+        command
+            .arg("-u")
+            .arg("-c")
+            .arg(include_str!("../xbox_bridge.py"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+            command.creation_flags(0x0800_0000 | 0x0000_4000);
+        }
+        match command.spawn() {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        match serde_json::from_str::<PadSnapshot>(&line) {
+                            Ok(pad) => shared.update(pad),
+                            Err(_) => continue,
+                        }
+                    }
+                }
+                let _ = child.wait();
+                shared.mark_bridge_failure("Xbox 输入桥接进程已退出".to_string());
+            }
+            Err(error) => {
+                shared.mark_bridge_failure(format!(
+                    "无法启动 Xbox 输入读取进程（需要 PATH 中的 python + pygame）: {error}"
+                ));
+            }
+        }
+    })
+}
+
+/// Commanded linear speed at full stick deflection (m/s). Edit to tune.
+const MAX_LINEAR_SPEED_M_S: f64 = 0.03;
+/// Command-shaping slew rate for linear velocity (m/s^2).
+const MAX_LINEAR_ACCEL_M_S2: f64 = 0.15;
+/// Commanded angular speed at full deflection (°/s). Edit to tune.
+const MAX_ANGULAR_SPEED_DEG_S: f64 = 12.0;
+/// Command-shaping slew rate for angular velocity (°/s²).
+const MAX_ANGULAR_ACCEL_DEG_S2: f64 = 30.0;
+/// Radial stick deadzone (fraction of full deflection).
+const STICK_DEADZONE: f64 = 0.12;
+/// Reject a stale bridge sample only for input mapping; a missing sample maps
+/// to zero target just like a centered stick.
+const PAD_STALE_MS: u64 = 350;
+/// Jerk is bounded to this multiple of acceleration to keep FCI commands smooth.
+const JERK_FACTOR: f64 = 8.0;
+
+/// Radial deadzone plus linear amplitude scaling outside the deadzone.
+fn stick_radial(x: f64, y: f64) -> (f64, f64) {
+    let x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
+    let y = if y.is_finite() { y.clamp(-1.0, 1.0) } else { 0.0 };
+    let radius = x.hypot(y);
+    if radius <= STICK_DEADZONE || radius <= 1e-12 {
+        (0.0, 0.0)
+    } else {
+        let gain = ((radius.min(1.0) - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)) / radius;
+        (x * gain, y * gain)
+    }
+}
+
+/// One step of a jerk-limited velocity tracker.
+fn track_axis(
+    velocity: f64,
+    acceleration: f64,
+    target: f64,
+    accel_limit: f64,
+    jerk_limit: f64,
+    dt: f64,
+) -> (f64, f64) {
+    let error = target - velocity;
+    let desired_acceleration = if error.abs() < 1e-12 {
+        0.0
+    } else {
+        let magnitude = (2.0 * accel_limit * error.abs()).sqrt().min(accel_limit);
+        error.signum() * magnitude
+    };
+    let delta_a = (desired_acceleration - acceleration).clamp(-jerk_limit * dt, jerk_limit * dt);
+    let mut next_a = acceleration + delta_a;
+    let mut next_v = velocity + next_a * dt;
+    if (target - velocity) * (target - next_v) < 0.0 || (target - next_v).abs() < 1e-12 {
+        next_v = target;
+        next_a = 0.0;
+    }
+    (next_v, next_a)
+}
+
+pub fn run(ip: &str) -> RobotResult<()> {
+    println!("scheduling: {}", crate::wasd::boost_scheduling_priority());
+
+    let xbox = Arc::new(XboxShared::default());
+    let _bridge = spawn_bridge(xbox.clone());
+    let quit = Arc::new(AtomicBool::new(false));
+    let raw_guard = crate::wasd::RawModeGuard::new()?;
+    let key_listener = crate::wasd::spawn_quit_listener(quit.clone());
+
+    println!("waiting for Xbox controller (Q/Esc/Ctrl+C to quit)...");
+    let mut last_error = String::new();
+    loop {
+        if xbox.poll_controls(PAD_STALE_MS).1 {
+            break;
+        }
+        if quit.load(Ordering::Relaxed) {
+            quit.store(true, Ordering::Relaxed);
+            let _ = key_listener.join();
+            drop(raw_guard);
+            return Ok(());
+        }
+        if let Some(error) = xbox.bridge_error() {
+            if error != last_error {
+                eprintln!("Xbox bridge: {error}");
+                last_error = error;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    println!("Xbox controller: {}", xbox.controller_name());
+    println!("LS up/down = forward/back (+/-base X), left/right = left/right (+/-base Y)");
+    println!("RS up/down = positive/negative tool X rotation, left/right = positive/negative tool Y rotation");
+    println!("RB/LB = positive/negative tool Z rotation; X or Q/Esc/Ctrl+C = stop & exit");
+    println!(
+        "linear {:.1} cm/s @ {:.0} cm/s^2, angular {:.0} deg/s @ {:.0} deg/s^2, deadzone {:.0}%",
+        MAX_LINEAR_SPEED_M_S * 100.0,
+        MAX_LINEAR_ACCEL_M_S2 * 100.0,
+        MAX_ANGULAR_SPEED_DEG_S,
+        MAX_ANGULAR_ACCEL_DEG_S2,
+        STICK_DEADZONE * 100.0
+    );
+    println!("no software travel limits, session timeout, mode/velocity preflight or autostop timer");
+
+    let mut robot = FrankaEmika::new(ip);
+    crate::recover_if_needed(&mut robot)?;
+    robot.set_default_behavior()?;
+
+    let mut velocity = [0.0_f64; 6];
+    let mut acceleration = [0.0_f64; 6];
+    let mut finishing = false;
+    let linear_accel_limit = MAX_LINEAR_ACCEL_M_S2;
+    let linear_jerk_limit = linear_accel_limit * JERK_FACTOR;
+    let angular_accel_limit = MAX_ANGULAR_ACCEL_DEG_S2.to_radians();
+    let angular_jerk_limit = angular_accel_limit * JERK_FACTOR;
+
+    let outcome = robot.control_with::<CartesianVelocityControl<7>, _>(|obs, period| {
+        let dt = if period.is_zero() {
+            0.001
+        } else {
+            period.as_secs_f64().clamp(0.0005, 0.01)
+        };
+
+        if quit.load(Ordering::Relaxed) {
+            finishing = true;
+        }
+        let (pad, fresh) = xbox.poll_controls(PAD_STALE_MS);
+        if fresh && pad.x {
+            finishing = true;
+        }
+
+        let mut norm_x = 0.0_f64;
+        let mut norm_y = 0.0_f64;
+        let mut tool_rot = [0.0_f64; 3];
+        if fresh && !finishing {
+            let (lx, ly) = stick_radial(pad.lx, pad.ly);
+            let (rx, ry) = stick_radial(pad.rx, pad.ry);
+            // SDL raw axes are positive toward down/right.
+            norm_x = -ly;
+            norm_y = -lx;
+            tool_rot = [
+                -ry,
+                rx,
+                (if pad.rb { 1.0 } else { 0.0 }) - (if pad.lb { 1.0 } else { 0.0 }),
+            ];
+        }
+
+        let desired_x = norm_x.clamp(-1.0, 1.0) * MAX_LINEAR_SPEED_M_S;
+        let desired_y = norm_y.clamp(-1.0, 1.0) * MAX_LINEAR_SPEED_M_S;
+
+        let max_angular_speed = MAX_ANGULAR_SPEED_DEG_S.to_radians();
+        let tool_w = [
+            tool_rot[0].clamp(-1.0, 1.0) * max_angular_speed,
+            tool_rot[1].clamp(-1.0, 1.0) * max_angular_speed,
+            tool_rot[2].clamp(-1.0, 1.0) * max_angular_speed,
+        ];
+        let base_w = if tool_rot == [0.0; 3] {
+            [0.0; 3]
+        } else if let Some(matrix) = obs.flange.meas.pose.as_ref().map(|pose| pose.homo()) {
+            [
+                matrix[0] * tool_w[0] + matrix[4] * tool_w[1] + matrix[8] * tool_w[2],
+                matrix[1] * tool_w[0] + matrix[5] * tool_w[1] + matrix[9] * tool_w[2],
+                matrix[2] * tool_w[0] + matrix[6] * tool_w[1] + matrix[10] * tool_w[2],
+            ]
+        } else {
+            tool_w
+        };
+
+        (velocity[0], acceleration[0]) = track_axis(
+            velocity[0],
+            acceleration[0],
+            desired_x,
+            linear_accel_limit,
+            linear_jerk_limit,
+            dt,
+        );
+        (velocity[1], acceleration[1]) = track_axis(
+            velocity[1],
+            acceleration[1],
+            desired_y,
+            linear_accel_limit,
+            linear_jerk_limit,
+            dt,
+        );
+        velocity[2] = 0.0;
+        acceleration[2] = 0.0;
+        for axis in 0..3 {
+            let index = 3 + axis;
+            (velocity[index], acceleration[index]) = track_axis(
+                velocity[index],
+                acceleration[index],
+                base_w[axis],
+                angular_accel_limit,
+                angular_jerk_limit,
+                dt,
+            );
+        }
+
+        let linear_speed = velocity[0].hypot(velocity[1]);
+        let angular_speed = velocity[3].hypot(velocity[4]).hypot(velocity[5]);
+        let peak_accel = acceleration.iter().fold(0.0_f64, |max, value| max.max(value.abs()));
+        let done = finishing
+            && linear_speed < 0.0005
+            && angular_speed < 0.0005
+            && peak_accel < 0.005;
+        if done {
+            velocity = [0.0; 6];
+            acceleration = [0.0; 6];
+        }
+        (velocity, done)
+    });
+
+    quit.store(true, Ordering::Relaxed);
+    let _ = key_listener.join();
+    drop(raw_guard);
+
+    match outcome {
+        Ok(()) => {
+            let after = robot.read_state()?;
+            println!("session ended (robot_mode: {:?})", after.robot_mode);
+            println!("last_motion_errors: {:?}", after.last_motion_errors);
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("xbox session failed: {error:?}");
+            if let Ok(after) = robot.read_state() {
+                println!("robot_mode: {:?}", after.robot_mode);
+                println!("current_errors: {:?}", after.current_errors);
+                println!("last_motion_errors: {:?}", after.last_motion_errors);
+            }
+            Err(error)
+        }
+    }
+}

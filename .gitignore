@@ -1,0 +1,24 @@
+# Rust build artifacts
+/franka-control/target/
+**/target/
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Duplicate source archive
+/XboxArm.zip
+
+# Upstream reference checkout with its own .git and remote
+/roplat-skills/
+
+# OS / editor / local files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+*.log
