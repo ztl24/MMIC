@@ -5,7 +5,6 @@
 
 #[cfg(any(not(windows), feature = "fci-timing"))]
 use std::io::{BufRead, BufReader};
-use std::panic::{self, AssertUnwindSafe};
 #[cfg(any(not(windows), feature = "fci-timing"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -13,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use franka_rust::{FrankaEmika, FrankaGripper};
+use franka_rust::FrankaEmika;
 use robot_behavior::{Robot, RobotResult, behavior::*};
 use serde::Deserialize;
 
@@ -270,12 +269,12 @@ const RETURN_TIMEOUT: Duration = Duration::from_secs(12);
 const RETURN_TOLERANCE_M: f64 = 0.0001;
 /// Conservative braking fraction used to approach the recorded start hard target.
 const RETURN_BRAKE_FACTOR: f64 = 0.25;
-/// If no Franka Hand is detected, hold during B's closing phase briefly then return.
-const NO_GRIPPER_CLOSE_WAIT: Duration = Duration::from_millis(400);
-/// Franka Hand grasp settings used for B's sustained close state.
-const GRIPPER_CLOSE_WIDTH_M: f64 = 0.0;
+const LONG_PRESS: Duration = Duration::from_millis(500);
+/// Franka Hand, variable object widths. Force is the requested setpoint in N.
 const GRIPPER_CLOSE_SPEED_M_S: f64 = 0.1;
 const GRIPPER_CLOSE_FORCE_N: f64 = 20.0;
+const GRIPPER_OPEN_WIDTH_M: f64 = 0.08;
+const GRIPPER_OPEN_SPEED_M_S: f64 = 0.05;
 /// Triggers below this are treated as released when checking the neutral pose.
 const TRIGGER_RELEASE_THRESHOLD: f64 = 0.05;
 
@@ -298,6 +297,7 @@ const GRIPPER_RESULT_ERROR: u8 = 2;
 
 struct GripperShared {
     status: AtomicU8,
+    open_requested: AtomicBool,
     close_request: AtomicU32,
     close_completed: AtomicU32,
     close_result: AtomicU8,
@@ -308,6 +308,7 @@ impl Default for GripperShared {
     fn default() -> Self {
         Self {
             status: AtomicU8::new(GRIPPER_INITIALIZING),
+            open_requested: AtomicBool::new(false),
             close_request: AtomicU32::new(0),
             close_completed: AtomicU32::new(0),
             close_result: AtomicU8::new(GRIPPER_RESULT_BUSY),
@@ -316,15 +317,15 @@ impl Default for GripperShared {
     }
 }
 
+#[path = "hand.rs"]
+mod hand;
+
 fn spawn_gripper(ip: String, shared: Arc<GripperShared>) -> JoinHandle<()> {
     thread::spawn(move || {
-        let previous_hook = panic::take_hook();
-        panic::set_hook(Box::new(|_| {}));
-        let created = panic::catch_unwind(AssertUnwindSafe(|| FrankaGripper::new(&ip)));
-        panic::set_hook(previous_hook);
-        let mut gripper = match created {
+        let mut gripper = match hand::Hand::connect(&ip) {
             Ok(gripper) => gripper,
-            Err(_) => {
+            Err(error) => {
+                eprintln!("Gripper unavailable: {error}");
                 shared.status.store(GRIPPER_UNAVAILABLE, Ordering::Release);
                 return;
             }
@@ -332,21 +333,34 @@ fn spawn_gripper(ip: String, shared: Arc<GripperShared>) -> JoinHandle<()> {
         shared.status.store(GRIPPER_READY, Ordering::Release);
 
         let mut handled_sequence = 0_u32;
+        let mut opened = false;
         loop {
             if shared.stop_requested.load(Ordering::Acquire) {
-                let _ = gripper.stop();
                 break;
             }
+            if shared.open_requested.load(Ordering::Acquire) {
+                if !opened {
+                    opened = true;
+                    if let Err(error) = gripper.open_while_held(&shared) {
+                        eprintln!("Gripper opening failed: {error}");
+                        shared.status.store(GRIPPER_RUNTIME_ERROR, Ordering::Release);
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            opened = false;
             let sequence = shared.close_request.load(Ordering::Acquire);
             if sequence != handled_sequence {
                 handled_sequence = sequence;
-                let result = match gripper.grasp(
-                    GRIPPER_CLOSE_WIDTH_M,
-                    GRIPPER_CLOSE_SPEED_M_S,
-                    GRIPPER_CLOSE_FORCE_N,
-                ) {
-                    Ok(_) => GRIPPER_RESULT_OK,
-                    Err(_) => GRIPPER_RESULT_ERROR,
+                let result = match gripper.grasp(&shared) {
+                    Ok(true) => GRIPPER_RESULT_OK,
+                    Ok(false) => GRIPPER_RESULT_ERROR,
+                    Err(error) => {
+                        eprintln!("Gripper grasp failed: {error}");
+                        GRIPPER_RESULT_ERROR
+                    }
                 };
                 shared.close_result.store(result, Ordering::Relaxed);
                 shared.close_completed.store(sequence, Ordering::Release);
@@ -373,6 +387,7 @@ fn enter_stop(
     }
     *phase = AutoPhase::Stop;
     *finishing = true;
+    gripper.open_requested.store(false, Ordering::Release);
     gripper.stop_requested.store(true, Ordering::Release);
 }
 
@@ -433,6 +448,9 @@ fn controller<'a>(
     let mut phase = AutoPhase::Manual;
     let mut armed = false;
     let mut previous_pad = PadControls::default();
+    let mut y_held = Duration::ZERO;
+    let mut b_held = Duration::ZERO;
+    let mut b_opening = false;
     let mut auto_start = [0.0_f64; 3];
     let mut auto_axis = [0.0_f64; 3];
     let mut auto_since = Instant::now();
@@ -454,12 +472,43 @@ fn controller<'a>(
             enter_stop("terminal quit", &mut stop_reason, &mut phase, &mut finishing, gripper);
         }
         let a_edge = fresh && pad.a && !previous_pad.a;
-        let b_edge = fresh && pad.b && !previous_pad.b;
+        let was_b = previous_pad.b;
+        let was_y = previous_pad.y;
         previous_pad = pad;
 
         if fresh && pad.x && !finishing {
             enter_stop("X button pressed", &mut stop_reason, &mut phase, &mut finishing, gripper);
         }
+
+        // Only count consecutive valid input. The first sample of a press
+        // starts its timer; a lost sample cancels it without producing a tap.
+        let manual = phase == AutoPhase::Manual && armed;
+        let b_allowed = fresh && !finishing && (manual || phase == AutoPhase::Advance || b_opening);
+        let b_tap = b_allowed && was_b && !pad.b && !b_opening
+            && b_held.saturating_add(period) < LONG_PRESS;
+        if b_allowed && pad.b {
+            if was_b {
+                b_held = b_held.saturating_add(period);
+            }
+            if !b_opening && b_held >= LONG_PRESS {
+                b_opening = true;
+                // A long B cancels ADVANCE and never queues a grasp or a return.
+                phase = AutoPhase::Manual;
+                armed = false;
+                gripper.open_requested.store(true, Ordering::Release);
+            }
+        } else {
+            b_held = Duration::ZERO;
+            if b_opening {
+                gripper.open_requested.store(false, Ordering::Release);
+                b_opening = false;
+            }
+        }
+        y_held = if manual && fresh && !finishing && pad.y && was_y && !pad.b && !was_b {
+            y_held.saturating_add(period)
+        } else {
+            Duration::ZERO
+        };
 
         let position = pose_matrix.map(|matrix| [matrix[12], matrix[13], matrix[14]]);
 
@@ -486,7 +535,12 @@ fn controller<'a>(
                     && pad.rt < TRIGGER_RELEASE_THRESHOLD;
                 if !armed {
                     armed = neutral;
-                } else if a_edge && !pad.b {
+                } else if pad.b || was_b {
+                    // Pause during B and on release, including a manual tap.
+                } else if pad.y {
+                    // Suppress stick and trigger targets for a purely vertical lift.
+                    lift_up = y_held >= LONG_PRESS;
+                } else if a_edge {
                     if let (Some(matrix), Some(start)) = (pose_matrix, position) {
                         let forward = [matrix[8], matrix[9], matrix[10]];
                         let length = forward[0].hypot(forward[1]).hypot(forward[2]);
@@ -501,13 +555,10 @@ fn controller<'a>(
                     } else {
                         enter_stop("pose unavailable at A", &mut stop_reason, &mut phase, &mut finishing, gripper);
                     }
-                } else if pad.b {
-                    // B without A's recorded start does nothing; suppress manual input while held.
                 } else {
                     // SDL raw axes are positive toward down/right.
                     norm_x = -sly;
                     norm_y = -slx;
-                    lift_up = pad.y;
                     tool_rot = [-sry, srx, pad.rt - pad.lt];
                 }
             }
@@ -520,7 +571,7 @@ fn controller<'a>(
                 enter_stop("ADVANCE timeout", &mut stop_reason, &mut phase, &mut finishing, gripper);
             } else if position.is_none() {
                 enter_stop("pose unavailable during ADVANCE", &mut stop_reason, &mut phase, &mut finishing, gripper);
-            } else if b_edge {
+            } else if b_tap {
                 phase = AutoPhase::Closing;
                 auto_since = Instant::now();
                 close_sequence = 0;
@@ -554,10 +605,7 @@ fn controller<'a>(
                         }
                     }
                     GRIPPER_UNAVAILABLE => {
-                        if auto_since.elapsed() >= NO_GRIPPER_CLOSE_WAIT {
-                            phase = AutoPhase::Return;
-                            auto_since = Instant::now();
-                        }
+                        enter_stop("gripper unavailable", &mut stop_reason, &mut phase, &mut finishing, gripper);
                     }
                     GRIPPER_INITIALIZING => {}
                     _ => {
@@ -622,7 +670,7 @@ fn controller<'a>(
                 }
             }
             AutoPhase::Advance => {
-                if !finishing {
+                if !finishing && !pad.b {
                     target_linear = [
                         auto_axis[0] * MAX_LINEAR_SPEED_M_S,
                         auto_axis[1] * MAX_LINEAR_SPEED_M_S,
@@ -716,7 +764,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
     let _bridge = spawn_input(xbox.clone());
     let gripper_ip = std::env::var("FRANKA_GRIPPER_IP").unwrap_or_else(|_| ip.to_string());
     let gripper = Arc::new(GripperShared::default());
-    let _gripper_thread = spawn_gripper(gripper_ip, gripper.clone());
+    let gripper_thread = spawn_gripper(gripper_ip, gripper.clone());
     let quit = Arc::new(AtomicBool::new(false));
     let raw_guard = crate::wasd::RawModeGuard::new()?;
     let key_listener = crate::wasd::spawn_quit_listener(quit.clone());
@@ -728,6 +776,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
             break;
         }
         if quit.load(Ordering::Relaxed) {
+            gripper.stop_requested.store(true, Ordering::Release);
             quit.store(true, Ordering::Relaxed);
             let _ = key_listener.join();
             drop(raw_guard);
@@ -745,9 +794,10 @@ pub fn run(ip: &str) -> RobotResult<()> {
     println!("Release sticks, triggers and buttons to arm. If disconnected, quit with Q and restart.");
     println!("LS up/down = forward/back (+/-base X), left/right = left/right (+/-base Y)");
     println!("RS up/down = positive/negative tool X rotation, left/right = positive/negative tool Y rotation");
-    println!("RT/LT = positive/negative tool Z rotation; Y (hold) = lift upward (+base Z)");
+    println!("RT/LT = positive/negative tool Z rotation; hold Y 0.5 s = vertical lift (+base Z), release to decelerate");
     println!("X or Q/Esc/Ctrl+C = stop & exit");
-    println!("A = record start + TCP forward, then ADVANCE; B = stop + close gripper + RETURN to start");
+    println!("A = record start + ADVANCE; tap B in ADVANCE = grasp at {GRIPPER_CLOSE_FORCE_N} N, RETURN on success");
+    println!("Hold B 0.5 s in manual or ADVANCE = open gripper, release to stop opening");
     println!(
         "linear {:.1} cm/s @ {:.0} cm/s^2, angular {:.0} deg/s @ {:.0} deg/s^2, deadzone {:.0}%",
         MAX_LINEAR_SPEED_M_S * 100.0,
@@ -780,10 +830,14 @@ pub fn run(ip: &str) -> RobotResult<()> {
         (out.velocity, out.done)
     });
 
+    gripper.open_requested.store(false, Ordering::Release);
     gripper.stop_requested.store(true, Ordering::Release);
     quit.store(true, Ordering::Relaxed);
     let _ = key_listener.join();
     drop(raw_guard);
+    if gripper.status.load(Ordering::Acquire) == GRIPPER_READY {
+        let _ = gripper_thread.join();
+    }
 
     #[cfg(feature = "fci-timing")]
     trace.report("xbox", &outcome);
@@ -901,7 +955,7 @@ impl InputStats {
 
 // No robot, gripper or network connection. All outputs are discarded.
 pub(crate) fn pad_test() -> RobotResult<()> {
-    println!("OFFLINE input test (90 s). No robot connection. Release all controls, move sticks, press Y. X exits.");
+    println!("OFFLINE input test (90 s). No robot connection. Hold Y or B for 0.5 s. X exits.");
     let xbox = Arc::new(XboxShared::default());
     let _bridge = spawn_input(xbox.clone());
     let quit = AtomicBool::new(false);
@@ -926,8 +980,9 @@ pub(crate) fn pad_test() -> RobotResult<()> {
         input.update(p, fresh, &out);
         let active = out.velocity != [0.; 6];
         if now >= next || active != moving {
-            println!("{:5.1}s fresh={} armed={} LS={:+.2},{:+.2} RS={:+.2},{:+.2} LT={:.2} RT={:.2} A={} B={} Y={} simulated_motion={}",
-                start.elapsed().as_secs_f32(),fresh,out.armed,p.lx,p.ly,p.rx,p.ry,p.lt,p.rt,p.a,p.b,p.y,active);
+            println!("{:5.1}s fresh={} armed={} LS={:+.2},{:+.2} RS={:+.2},{:+.2} LT={:.2} RT={:.2} A={} B={} Y={} simulated_motion={} simulated_open={}",
+                start.elapsed().as_secs_f32(),fresh,out.armed,p.lx,p.ly,p.rx,p.ry,p.lt,p.rt,p.a,p.b,p.y,active,
+                gripper.open_requested.load(Ordering::Acquire));
             moving = active;
             next = now + Duration::from_millis(150);
         }
@@ -974,7 +1029,11 @@ mod input_tests {
         let mut step = controller(&quit, &grip);
         let dt = Duration::from_millis(1);
         assert!(step(PadControls::default(), true, None, dt).armed);
-        let out = step(PadControls { y: true, ..Default::default() }, true, None, dt);
+        let held = PadControls { y: true, ..Default::default() };
+        for _ in 0..LONG_PRESS.as_millis() {
+            assert_eq!(step(held, true, None, dt).velocity, [0.0; 6]);
+        }
+        let out = step(held, true, None, dt);
         assert!(out.velocity[2] > 0.);
         let out = step(PadControls { x: true, ..Default::default() }, true, None, dt);
         assert_eq!(out.reason, "X button pressed");
