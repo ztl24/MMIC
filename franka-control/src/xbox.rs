@@ -58,16 +58,16 @@ struct PadControls {
     rx: f64,
     ry: f64,
     x: bool,
-    lb: bool,
-    rb: bool,
+    lt: f64,
+    rt: f64,
 }
 
 struct XboxShared {
     snapshot: RwLock<PadSnapshot>,
     last_update_ms: AtomicU64,
-    /// Lock-free realtime copy: four SDL axes as i16 fixed point (LX, LY, RX,
-    /// RY), then connected/x/lb/rb flag bits. Read by the 1 kHz control loop
-    /// without locks or allocation.
+    /// Lock-free realtime copy: four stick axes as i16 fixed point (LX, LY,
+    /// RX, RY); button_bits packs connected/x plus 15-bit LT/RT trigger
+    /// magnitudes. Read by the 1 kHz control loop without locks or allocation.
     axes_bits: AtomicU64,
     button_bits: AtomicU32,
 }
@@ -98,11 +98,12 @@ impl XboxShared {
             | ((encode_axis(pad.ly) as u64) << 16)
             | ((encode_axis(pad.rx) as u64) << 32)
             | ((encode_axis(pad.ry) as u64) << 48);
-        let mut buttons = 0_u32;
+        let lt = if pad.lt.is_finite() { pad.lt.clamp(0.0, 1.0) } else { 0.0 };
+        let rt = if pad.rt.is_finite() { pad.rt.clamp(0.0, 1.0) } else { 0.0 };
+        let mut buttons = ((lt * 32767.0).round() as u32) << 2;
+        buttons |= ((rt * 32767.0).round() as u32) << 17;
         if pad.connected { buttons |= 1; }
         if pad.x { buttons |= 2; }
-        if pad.lb { buttons |= 4; }
-        if pad.rb { buttons |= 8; }
         self.axes_bits.store(axes, Ordering::Relaxed);
         self.button_bits.store(buttons, Ordering::Relaxed);
         // Release publishes the lock-free copies and the snapshot together.
@@ -143,8 +144,8 @@ impl XboxShared {
             rx: decode_axis(axes >> 32),
             ry: decode_axis(axes >> 48),
             x: buttons & 2 != 0,
-            lb: buttons & 4 != 0,
-            rb: buttons & 8 != 0,
+            lt: ((buttons >> 2) & 0x7fff) as f64 / 32767.0,
+            rt: ((buttons >> 17) & 0x7fff) as f64 / 32767.0,
         };
         (pad, connected && age <= max_age_ms)
     }
@@ -301,7 +302,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
     println!("Xbox controller: {}", xbox.controller_name());
     println!("LS up/down = forward/back (+/-base X), left/right = left/right (+/-base Y)");
     println!("RS up/down = positive/negative tool X rotation, left/right = positive/negative tool Y rotation");
-    println!("RB/LB = positive/negative tool Z rotation; X or Q/Esc/Ctrl+C = stop & exit");
+    println!("RT/LT = positive/negative tool Z rotation; X or Q/Esc/Ctrl+C = stop & exit");
     println!(
         "linear {:.1} cm/s @ {:.0} cm/s^2, angular {:.0} deg/s @ {:.0} deg/s^2, deadzone {:.0}%",
         MAX_LINEAR_SPEED_M_S * 100.0,
@@ -348,11 +349,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
             // SDL raw axes are positive toward down/right.
             norm_x = -ly;
             norm_y = -lx;
-            tool_rot = [
-                -ry,
-                rx,
-                (if pad.rb { 1.0 } else { 0.0 }) - (if pad.lb { 1.0 } else { 0.0 }),
-            ];
+            tool_rot = [-ry, rx, pad.rt - pad.lt];
         }
 
         let desired_x = norm_x.clamp(-1.0, 1.0) * MAX_LINEAR_SPEED_M_S;
