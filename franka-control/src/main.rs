@@ -5,6 +5,8 @@
 //! Before any motion: FCI active in Desk, brakes released, user-stop released,
 //! workspace clear, emergency stop within reach.
 
+#[cfg(feature = "fci-timing")]
+mod timing;
 mod wasd;
 mod xbox;
 
@@ -20,7 +22,7 @@ const MIN_SCALE: f64 = 0.01;
 const MAX_SCALE: f64 = 0.5;
 
 fn usage() -> &'static str {
-    "usage:\n  franka-control status [robot_ip]\n  franka-control raw [robot_ip]\n  franka-control recover [robot_ip]\n  franka-control nudge <joint 1-7> <delta_rad> <speed_scale 0.01-0.5> [robot_ip]\n  franka-control advance <joint 1-7> <total_delta_rad> <max_step_rad> <step_seconds> [robot_ip]\n  franka-control hold [cycles] [robot_ip]\n  franka-control ramp <joint 1-7> <delta_rad> <cycles 50-5000> [robot_ip]\n  franka-control wasd [robot_ip]          interactive Cartesian jog (W/A/S/D, Q/Esc/Ctrl+C quit)\n  franka-control wasd --selftest [robot_ip]\n  franka-control xbox [robot_ip]          direct Xbox controller Cartesian jog (X or Q/Esc/Ctrl+C stop)"
+    "usage:\n  franka-control status [robot_ip]\n  franka-control raw [robot_ip]\n  franka-control recover [robot_ip]\n  franka-control nudge <joint 1-7> <delta_rad> <speed_scale 0.01-0.5> [robot_ip]\n  franka-control advance <joint 1-7> <total_delta_rad> <max_step_rad> <step_seconds> [robot_ip]\n  franka-control hold [cycles] [robot_ip]\n  franka-control ramp <joint 1-7> <delta_rad> <cycles 50-5000> [robot_ip]\n  franka-control wasd [robot_ip]          interactive Cartesian jog (W/A/S/D, Q/Esc/Ctrl+C quit)\n  franka-control wasd --selftest [robot_ip]\n  franka-control pad-test               offline controller check, no robot connection\n  franka-control xbox [robot_ip]          direct Xbox controller Cartesian jog (X or Q/Esc/Ctrl+C stop)"
 }
 
 
@@ -77,6 +79,11 @@ fn main() -> RobotResult<()> {
     };
 
     match command {
+        "pad-test" if args.len() == 1 => xbox::pad_test(),
+        #[cfg(feature = "fci-timing")]
+        "probe-zero" if args.len() == 3 && matches!(args[1].as_str(), "baseline" | "xbox" | "xbox-noaudio" | "xinput") => {
+            xbox::probe_zero(&args[2], &args[1])
+        }
         "status" => {
             let ip = args.get(1).map(String::as_str).unwrap_or(DEFAULT_ROBOT_IP);
             let mut robot = FrankaEmika::new(ip);

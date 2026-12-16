@@ -233,7 +233,11 @@ pub fn run(ip: &str, selftest: Option<u8>) -> RobotResult<()> {
     let mut finishing = false;
     let mut max_speed_seen = 0.0_f64;
 
+    #[cfg(feature = "fci-timing")]
+    let mut trace = crate::timing::Trace::new(&robot);
     let outcome = robot.control_with::<CartesianVelocityControl<7>, _>(|_obs, period| {
+        #[cfg(feature = "fci-timing")]
+        let entered = std::time::Instant::now();
         let dt = if period.is_zero() {
             0.001
         } else {
@@ -273,6 +277,8 @@ pub fn run(ip: &str, selftest: Option<u8>) -> RobotResult<()> {
         if done {
             velocity = [0.0; 6];
         }
+        #[cfg(feature = "fci-timing")]
+        trace.record(entered, period, None, velocity);
         (velocity, done)
     });
 
@@ -280,6 +286,8 @@ pub fn run(ip: &str, selftest: Option<u8>) -> RobotResult<()> {
     let _ = input_thread.join();
     drop(raw_guard);
 
+    #[cfg(feature = "fci-timing")]
+    trace.report("wasd", &outcome);
     match outcome {
         Ok(()) => {
             let after = robot.read_state()?;

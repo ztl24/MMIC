@@ -1,11 +1,12 @@
 //! Direct Xbox controller Cartesian jogging for a Franka Panda through FCI.
 //!
-//! A Python/pygame sidecar reads the Bluetooth Xbox controller and emits raw
-//! JSON lines. The realtime control callback reads a lock-free copy of the
-//! latest stick/button state; there is no HTTP server or browser UI.
+//! Windows uses a dedicated XInput reader. The realtime callback only reads
+//! published values. The SDL sidecar is retained for the comparison probes.
 
+#[cfg(any(not(windows), feature = "fci-timing"))]
 use std::io::{BufRead, BufReader};
 use std::panic::{self, AssertUnwindSafe};
+#[cfg(any(not(windows), feature = "fci-timing"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -179,7 +180,19 @@ impl XboxShared {
     }
 }
 
-fn spawn_bridge(shared: Arc<XboxShared>) -> JoinHandle<()> {
+#[cfg(windows)]
+#[path = "xinput.rs"]
+mod xinput;
+
+fn spawn_input(shared: Arc<XboxShared>) -> JoinHandle<()> {
+    #[cfg(windows)]
+    { xinput::spawn(shared) }
+    #[cfg(not(windows))]
+    { spawn_bridge(shared, true) }
+}
+
+#[cfg(any(not(windows), feature = "fci-timing"))]
+fn spawn_bridge(shared: Arc<XboxShared>, no_audio: bool) -> JoinHandle<()> {
     thread::spawn(move || {
         #[cfg(target_os = "windows")]
         {
@@ -201,6 +214,9 @@ fn spawn_bridge(shared: Arc<XboxShared>) -> JoinHandle<()> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if no_audio {
+            command.arg("--no-mixer");
+        }
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -399,58 +415,18 @@ fn track_axis(
     (next_v, next_a)
 }
 
-pub fn run(ip: &str) -> RobotResult<()> {
-    println!("scheduling: {}", crate::wasd::boost_scheduling_priority());
+struct Step {
+    velocity: [f64; 6],
+    done: bool,
+    armed: bool,
+    reason: &'static str,
+}
 
-    let xbox = Arc::new(XboxShared::default());
-    let _bridge = spawn_bridge(xbox.clone());
-    let gripper_ip = std::env::var("FRANKA_GRIPPER_IP").unwrap_or_else(|_| ip.to_string());
-    let gripper = Arc::new(GripperShared::default());
-    let _gripper_thread = spawn_gripper(gripper_ip, gripper.clone());
-    let quit = Arc::new(AtomicBool::new(false));
-    let raw_guard = crate::wasd::RawModeGuard::new()?;
-    let key_listener = crate::wasd::spawn_quit_listener(quit.clone());
-
-    println!("waiting for Xbox controller (Q/Esc/Ctrl+C to quit)...");
-    let mut last_error = String::new();
-    loop {
-        if xbox.poll_controls(PAD_STALE_MS).1 {
-            break;
-        }
-        if quit.load(Ordering::Relaxed) {
-            quit.store(true, Ordering::Relaxed);
-            let _ = key_listener.join();
-            drop(raw_guard);
-            return Ok(());
-        }
-        if let Some(error) = xbox.bridge_error() {
-            if error != last_error {
-                eprintln!("Xbox bridge: {error}");
-                last_error = error;
-            }
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    println!("Xbox controller: {}", xbox.controller_name());
-    println!("LS up/down = forward/back (+/-base X), left/right = left/right (+/-base Y)");
-    println!("RS up/down = positive/negative tool X rotation, left/right = positive/negative tool Y rotation");
-    println!("RT/LT = positive/negative tool Z rotation; Y (hold) = lift upward (+base Z)");
-    println!("X or Q/Esc/Ctrl+C = stop & exit");
-    println!("A = record start + TCP forward, then ADVANCE; B = stop + close gripper + RETURN to start");
-    println!(
-        "linear {:.1} cm/s @ {:.0} cm/s^2, angular {:.0} deg/s @ {:.0} deg/s^2, deadzone {:.0}%",
-        MAX_LINEAR_SPEED_M_S * 100.0,
-        MAX_LINEAR_ACCEL_M_S2 * 100.0,
-        MAX_ANGULAR_SPEED_DEG_S,
-        MAX_ANGULAR_ACCEL_DEG_S2,
-        STICK_DEADZONE * 100.0
-    );
-    println!("manual mode has no software travel/session limits; A/B automatic phases use reference timeouts");
-
-    let mut robot = FrankaEmika::new(ip);
-    crate::recover_if_needed(&mut robot)?;
-    robot.set_default_behavior()?;
-
+// Both the live callback and the offline input test run this same state machine.
+fn controller<'a>(
+    quit: &'a AtomicBool,
+    gripper: &'a GripperShared,
+) -> impl FnMut(PadControls, bool, Option<[f64; 16]>, Duration) -> Step + 'a {
     let mut velocity = [0.0_f64; 6];
     let mut acceleration = [0.0_f64; 6];
     let mut finishing = false;
@@ -467,7 +443,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
     let angular_accel_limit = MAX_ANGULAR_ACCEL_DEG_S2.to_radians();
     let angular_jerk_limit = angular_accel_limit * JERK_FACTOR;
 
-    let outcome = robot.control_with::<CartesianVelocityControl<7>, _>(|obs, period| {
+    move |pad, fresh, pose_matrix, period| {
         let dt = if period.is_zero() {
             0.001
         } else {
@@ -475,18 +451,16 @@ pub fn run(ip: &str) -> RobotResult<()> {
         };
 
         if quit.load(Ordering::Relaxed) && !finishing {
-            enter_stop("terminal quit", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            enter_stop("terminal quit", &mut stop_reason, &mut phase, &mut finishing, gripper);
         }
-        let (pad, fresh) = xbox.poll_controls(PAD_STALE_MS);
         let a_edge = fresh && pad.a && !previous_pad.a;
         let b_edge = fresh && pad.b && !previous_pad.b;
         previous_pad = pad;
 
         if fresh && pad.x && !finishing {
-            enter_stop("X button pressed", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            enter_stop("X button pressed", &mut stop_reason, &mut phase, &mut finishing, gripper);
         }
 
-        let pose_matrix = obs.flange.meas.pose.as_ref().map(|pose| pose.homo());
         let position = pose_matrix.map(|matrix| [matrix[12], matrix[13], matrix[14]]);
 
         let mut norm_x = 0.0_f64;
@@ -522,10 +496,10 @@ pub fn run(ip: &str) -> RobotResult<()> {
                             auto_since = Instant::now();
                             phase = AutoPhase::Advance;
                         } else {
-                            enter_stop("invalid TCP forward axis at A", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                            enter_stop("invalid TCP forward axis at A", &mut stop_reason, &mut phase, &mut finishing, gripper);
                         }
                     } else {
-                        enter_stop("pose unavailable at A", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                        enter_stop("pose unavailable at A", &mut stop_reason, &mut phase, &mut finishing, gripper);
                     }
                 } else if pad.b {
                     // B without A's recorded start does nothing; suppress manual input while held.
@@ -541,11 +515,11 @@ pub fn run(ip: &str) -> RobotResult<()> {
 
         if phase == AutoPhase::Advance {
             if !fresh {
-                enter_stop("controller stale during ADVANCE", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                enter_stop("controller stale during ADVANCE", &mut stop_reason, &mut phase, &mut finishing, gripper);
             } else if auto_since.elapsed() >= ADVANCE_TIMEOUT {
-                enter_stop("ADVANCE timeout", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                enter_stop("ADVANCE timeout", &mut stop_reason, &mut phase, &mut finishing, gripper);
             } else if position.is_none() {
-                enter_stop("pose unavailable during ADVANCE", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                enter_stop("pose unavailable during ADVANCE", &mut stop_reason, &mut phase, &mut finishing, gripper);
             } else if b_edge {
                 phase = AutoPhase::Closing;
                 auto_since = Instant::now();
@@ -555,11 +529,11 @@ pub fn run(ip: &str) -> RobotResult<()> {
 
         if phase == AutoPhase::Closing {
             if !fresh {
-                enter_stop("controller stale during CLOSING", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                enter_stop("controller stale during CLOSING", &mut stop_reason, &mut phase, &mut finishing, gripper);
             } else if auto_since.elapsed() >= CLOSING_TIMEOUT {
-                enter_stop("CLOSING timeout", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                enter_stop("CLOSING timeout", &mut stop_reason, &mut phase, &mut finishing, gripper);
             } else if position.is_none() {
-                enter_stop("pose unavailable during CLOSING", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                enter_stop("pose unavailable during CLOSING", &mut stop_reason, &mut phase, &mut finishing, gripper);
             } else {
                 match gripper.status.load(Ordering::Acquire) {
                     GRIPPER_READY => {
@@ -573,7 +547,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
                                     auto_since = Instant::now();
                                 }
                                 GRIPPER_RESULT_ERROR => {
-                                    enter_stop("gripper close failed", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                                    enter_stop("gripper close failed", &mut stop_reason, &mut phase, &mut finishing, gripper);
                                 }
                                 _ => {}
                             }
@@ -587,7 +561,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
                     }
                     GRIPPER_INITIALIZING => {}
                     _ => {
-                        enter_stop("gripper runtime error", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                        enter_stop("gripper runtime error", &mut stop_reason, &mut phase, &mut finishing, gripper);
                     }
                 }
             }
@@ -595,9 +569,9 @@ pub fn run(ip: &str) -> RobotResult<()> {
 
         if phase == AutoPhase::Return {
             if !fresh {
-                enter_stop("controller stale during RETURN", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                enter_stop("controller stale during RETURN", &mut stop_reason, &mut phase, &mut finishing, gripper);
             } else if auto_since.elapsed() >= RETURN_TIMEOUT {
-                enter_stop("RETURN timeout", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                enter_stop("RETURN timeout", &mut stop_reason, &mut phase, &mut finishing, gripper);
             } else if let Some(current) = position {
                 let delta = [
                     current[0] - auto_start[0],
@@ -619,7 +593,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
                     || lateral_distance > RETURN_TOLERANCE_M
                     || along <= 0.0
                 {
-                    enter_stop("RETURN deviated from path or crossed start", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                    enter_stop("RETURN deviated from path or crossed start", &mut stop_reason, &mut phase, &mut finishing, gripper);
                 } else {
                     let remaining = (along - RETURN_TOLERANCE_M).max(0.0);
                     let speed = (2.0
@@ -635,7 +609,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
                     ];
                 }
             } else {
-                enter_stop("pose unavailable during RETURN", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                enter_stop("pose unavailable during RETURN", &mut stop_reason, &mut phase, &mut finishing, gripper);
             }
         }
 
@@ -731,7 +705,79 @@ pub fn run(ip: &str) -> RobotResult<()> {
             velocity = [0.0; 6];
             acceleration = [0.0; 6];
         }
-        (velocity, done)
+        Step { velocity, done, armed, reason: stop_reason }
+    }
+}
+
+pub fn run(ip: &str) -> RobotResult<()> {
+    println!("scheduling: {}", crate::wasd::boost_scheduling_priority());
+
+    let xbox = Arc::new(XboxShared::default());
+    let _bridge = spawn_input(xbox.clone());
+    let gripper_ip = std::env::var("FRANKA_GRIPPER_IP").unwrap_or_else(|_| ip.to_string());
+    let gripper = Arc::new(GripperShared::default());
+    let _gripper_thread = spawn_gripper(gripper_ip, gripper.clone());
+    let quit = Arc::new(AtomicBool::new(false));
+    let raw_guard = crate::wasd::RawModeGuard::new()?;
+    let key_listener = crate::wasd::spawn_quit_listener(quit.clone());
+
+    println!("waiting for Xbox controller (Q/Esc/Ctrl+C to quit)...");
+    let mut last_error = String::new();
+    loop {
+        if xbox.poll_controls(PAD_STALE_MS).1 {
+            break;
+        }
+        if quit.load(Ordering::Relaxed) {
+            quit.store(true, Ordering::Relaxed);
+            let _ = key_listener.join();
+            drop(raw_guard);
+            return Ok(());
+        }
+        if let Some(error) = xbox.bridge_error() {
+            if error != last_error {
+                eprintln!("Xbox bridge: {error}");
+                last_error = error;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    println!("Xbox controller: {}", xbox.controller_name());
+    println!("Release sticks, triggers and buttons to arm. If disconnected, quit with Q and restart.");
+    println!("LS up/down = forward/back (+/-base X), left/right = left/right (+/-base Y)");
+    println!("RS up/down = positive/negative tool X rotation, left/right = positive/negative tool Y rotation");
+    println!("RT/LT = positive/negative tool Z rotation; Y (hold) = lift upward (+base Z)");
+    println!("X or Q/Esc/Ctrl+C = stop & exit");
+    println!("A = record start + TCP forward, then ADVANCE; B = stop + close gripper + RETURN to start");
+    println!(
+        "linear {:.1} cm/s @ {:.0} cm/s^2, angular {:.0} deg/s @ {:.0} deg/s^2, deadzone {:.0}%",
+        MAX_LINEAR_SPEED_M_S * 100.0,
+        MAX_LINEAR_ACCEL_M_S2 * 100.0,
+        MAX_ANGULAR_SPEED_DEG_S,
+        MAX_ANGULAR_ACCEL_DEG_S2,
+        STICK_DEADZONE * 100.0
+    );
+    println!("manual mode has no software travel/session limits; A/B automatic phases use reference timeouts");
+
+    let mut robot = FrankaEmika::new(ip);
+    crate::recover_if_needed(&mut robot)?;
+    robot.set_default_behavior()?;
+
+    let mut step = controller(&quit, &gripper);
+    let mut stop_reason = "";
+    let mut input = InputStats::default();
+    #[cfg(feature = "fci-timing")]
+    let mut trace = crate::timing::Trace::new(&robot);
+    let outcome = robot.control_with::<CartesianVelocityControl<7>, _>(|obs, period| {
+        #[cfg(feature = "fci-timing")]
+        let entered = Instant::now();
+        let (pad, fresh) = xbox.poll_controls(PAD_STALE_MS);
+        let pose = obs.flange.meas.pose.as_ref().map(|pose| pose.homo());
+        let out = step(pad, fresh, pose, period);
+        stop_reason = out.reason;
+        input.update(pad, fresh, &out);
+        #[cfg(feature = "fci-timing")]
+        trace.record(entered, period, Some(fresh), out.velocity);
+        (out.velocity, out.done)
     });
 
     gripper.stop_requested.store(true, Ordering::Release);
@@ -739,6 +785,9 @@ pub fn run(ip: &str) -> RobotResult<()> {
     let _ = key_listener.join();
     drop(raw_guard);
 
+    #[cfg(feature = "fci-timing")]
+    trace.report("xbox", &outcome);
+    input.report();
     match outcome {
         Ok(()) => {
             let after = robot.read_state()?;
@@ -758,5 +807,177 @@ pub fn run(ip: &str) -> RobotResult<()> {
             }
             Err(error)
         }
+    }
+}
+
+/// Limited live communication test. Never call the normal jog, gripper, setup
+/// or recovery paths here. The controller is sampled only for its timing load.
+#[cfg(feature = "fci-timing")]
+pub(crate) fn probe_zero(ip: &str, variant: &str) -> RobotResult<()> {
+    use franka_rust::types::robot_state::RobotMode;
+    use robot_behavior::RobotException;
+
+    let reject = |msg: &str| RobotException::CommandException(msg.to_owned());
+    let with_pad = variant != "baseline";
+    let pad = Arc::new(XboxShared::default());
+    if with_pad {
+        let _bridge = if variant == "xinput" {
+            spawn_input(pad.clone())
+        } else {
+            spawn_bridge(pad.clone(), variant == "xbox-noaudio")
+        };
+        let wait = Instant::now();
+        while !pad.poll_controls(PAD_STALE_MS).1 {
+            if wait.elapsed() > Duration::from_secs(4) {
+                return Err(reject("No live Xbox samples; no control started"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        println!("Input load only: {}", pad.controller_name());
+    }
+    let mut robot = FrankaEmika::new(ip);
+    let scheduling = crate::wasd::boost_scheduling_priority();
+    println!("Zero Cartesian velocity only, 6 s maximum command window. {scheduling}");
+    for _ in 0..20 {
+        let state = robot.read_state()?;
+        if state.robot_mode != RobotMode::Idle || state.current_errors.is_some()
+            || state.dq.iter().any(|v| !v.is_finite() || v.abs() > 0.01)
+        {
+            return Err(reject(&format!(
+                "Preflight rejected: mode={:?}, errors={:?}, dq={:?}; no recovery or control attempted",
+                state.robot_mode, state.current_errors, state.dq
+            )));
+        }
+    }
+    let mut trace = crate::timing::Trace::new(&robot);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut stale = false;
+    let result = robot.control_with::<CartesianVelocityControl<7>, _>(|_, period| {
+        let entered = Instant::now();
+        let fresh = with_pad.then(|| pad.poll_controls(PAD_STALE_MS).1);
+        stale = fresh == Some(false);
+        let cmd = [0.0_f64; 6];
+        trace.record(entered, period, fresh, cmd);
+        (cmd, stale || entered >= deadline)
+    });
+    trace.report(&format!("zero-{variant}"), &result);
+    result?;
+    let after = robot.read_state()?;
+    println!("end mode={:?} last={:?}", after.robot_mode, after.last_motion_errors);
+    if stale || after.robot_mode != RobotMode::Idle {
+        return Err(reject("Probe stopped early or robot did not return to Idle"));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct InputStats {
+    fresh: u64,
+    armed: u64,
+    y: u64,
+    b: u64,
+    axes: [f64; 6],
+    moving: u64,
+}
+
+impl InputStats {
+    fn update(&mut self, p: PadControls, fresh: bool, step: &Step) {
+        self.moving += u64::from(step.velocity != [0.0; 6]);
+        if !fresh { return; }
+        self.fresh += 1;
+        self.armed += u64::from(step.armed);
+        self.y += u64::from(p.y);
+        self.b += u64::from(p.b);
+        for (peak, value) in self.axes.iter_mut().zip([p.lx, p.ly, p.rx, p.ry, p.lt, p.rt]) {
+            *peak = peak.max(value.abs());
+        }
+    }
+
+    fn report(&self) {
+        println!("Xbox input: fresh={} armed={} Y={} B={} peak |LX LY RX RY LT RT|={:.3?} nonzero={}",
+            self.fresh, self.armed, self.y, self.b, self.axes, self.moving);
+    }
+}
+
+// No robot, gripper or network connection. All outputs are discarded.
+pub(crate) fn pad_test() -> RobotResult<()> {
+    println!("OFFLINE input test (90 s). No robot connection. Release all controls, move sticks, press Y. X exits.");
+    let xbox = Arc::new(XboxShared::default());
+    let _bridge = spawn_input(xbox.clone());
+    let quit = AtomicBool::new(false);
+    let gripper = GripperShared::default();
+    let mut step = controller(&quit, &gripper);
+    let mut input = InputStats::default();
+    let start = Instant::now();
+    let mut next = start;
+    let mut last = start;
+    let mut moving = false;
+    let mut identified = false;
+    let pose = [1.,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.];
+    while start.elapsed() < Duration::from_secs(90) {
+        let now = Instant::now();
+        let (p, fresh) = xbox.poll_controls(PAD_STALE_MS);
+        if fresh && !identified {
+            println!("Xbox controller: {}", xbox.controller_name());
+            identified = true;
+        }
+        let out = step(p, fresh, Some(pose), now - last);
+        last = now;
+        input.update(p, fresh, &out);
+        let active = out.velocity != [0.; 6];
+        if now >= next || active != moving {
+            println!("{:5.1}s fresh={} armed={} LS={:+.2},{:+.2} RS={:+.2},{:+.2} LT={:.2} RT={:.2} A={} B={} Y={} simulated_motion={}",
+                start.elapsed().as_secs_f32(),fresh,out.armed,p.lx,p.ly,p.rx,p.ry,p.lt,p.rt,p.a,p.b,p.y,active);
+            moving = active;
+            next = now + Duration::from_millis(150);
+        }
+        if out.done {break;}
+        if let Some(error) = xbox.bridge_error() {
+            eprintln!("Xbox bridge: {error}");
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    input.report();
+    if let Some(error) = xbox.bridge_error() {
+        return Err(robot_behavior::RobotException::CommandException(error));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn requires_centering_then_maps_stick_and_rejects_stale_input() {
+        let xbox = XboxShared::default();
+        let quit = AtomicBool::new(false);
+        let grip = GripperShared::default();
+        let mut step = controller(&quit, &grip);
+        let mut tick = |ly: f64, stamp: u64| {
+            xbox.publish(PadSnapshot { connected: true, ly, ..Default::default() }, stamp);
+            let (pad, fresh) = xbox.poll_controls(PAD_STALE_MS);
+            step(pad, fresh, None, Duration::from_millis(1))
+        };
+        assert!(!tick(-1.0, now_ms()).armed);
+        assert!(tick(0.0, now_ms()).armed);
+        assert!(tick(-1.0, now_ms()).velocity[0] > 0.);
+        assert!(!tick(-1.0, now_ms() - PAD_STALE_MS - 1).armed);
+        assert!(!tick(-1.0, now_ms()).armed);
+    }
+
+    #[test]
+    fn lift_and_exit() {
+        let quit = AtomicBool::new(false);
+        let grip = GripperShared::default();
+        let mut step = controller(&quit, &grip);
+        let dt = Duration::from_millis(1);
+        assert!(step(PadControls::default(), true, None, dt).armed);
+        let out = step(PadControls { y: true, ..Default::default() }, true, None, dt);
+        assert!(out.velocity[2] > 0.);
+        let out = step(PadControls { x: true, ..Default::default() }, true, None, dt);
+        assert_eq!(out.reason, "X button pressed");
+        assert!(out.done);
     }
 }

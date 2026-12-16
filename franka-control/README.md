@@ -11,6 +11,10 @@
 - 已松开刹车、拉起/松开用户停使能装置，底座指示灯为蓝色常亮，`robot_mode` 为 `Idle`。
 - **工作空间清空，急停装置触手可及；任何时候以实体急停为最高优先级。**
 
+## 手柄离线测试
+
+在 Windows 上只连接一个 Xbox 手柄，先退出其他控制程序。运行 `.\target\release\franka-control.exe pad-test`，不需要 IP，不连接机械臂或夹爪。松开所有输入，确认 `fresh=true armed=true`，推摇杆后应看到坐标变化和 `simulated_motion=true`，按 X 退出，最长 90 秒。离线结果仅验证手柄与控制计算。
+
 ## Xbox 直接控制（无 UI）
 
 ```powershell
@@ -18,7 +22,7 @@ cd C:\Users\21934\Desktop\junior_1\MMIC\franka-control
 .\target\release\franka-control.exe xbox 172.16.0.2
 ```
 
-程序在终端等待蓝牙手柄连接，然后直接进入 FCI 笛卡尔速度控制。每次启动控制前会读取 `robot_mode`：若处于 `Reflux` 等异常锁定状态，自动调用 Franka 原生的 `automatic_error_recovery()` 清除锁定并等待回到 `Idle`；已经是 `Idle` 时不发任何额外指令。恢复命令本身不产生运动。蓝牙手柄由 `xbox_bridge.py`（Python + pygame，50 Hz 低优先级后台进程）读取；需要 PATH 中的 `python` 带 pygame，也可用环境变量 `FRANKA_PYTHON` 指定解释器。按 `X` 或终端 `Q / Esc / Ctrl+C` 平滑减速并退出。
+程序在终端等待蓝牙手柄连接，然后直接进入 FCI 笛卡尔速度控制。每次启动控制前会读取 `robot_mode`：若处于 `Reflux` 等异常锁定状态，自动调用 Franka 原生的 `automatic_error_recovery()` 清除锁定并等待回到 `Idle`；已经是 `Idle` 时不发任何额外指令。恢复命令本身不产生运动。Windows 版由后台线程通过 XInput 读取单个手柄，无需 Python 或 pygame。启动后先让摇杆、扳机和按键回中。断开连接后不会切换到其他手柄，用键盘 Q 退出，重新连接后再启动。按 `X` 或终端 `Q / Esc / Ctrl+C` 平滑减速并退出。
 
 | 手柄输入 | 动作 |
 |---|---|
@@ -92,8 +96,29 @@ cd C:\Users\21934\Desktop\junior_1\MMIC\franka-control
 
 如果运动被保护性中止，`raw` 里的 `robot_mode` 会显示 `Reflux`，`last_motion_errors` 会给出原因（例如 `CartesianReflex`、`CommunicationConstraintsViolation`、`JointMotionGeneratorVelocityDiscontinuity`）。先物理检查现场，再执行 `recover`。
 
+## FCI 通信诊断
+
+Windows 版普通 `xbox` 和 `pad-test` 共用 XInput 输入和控制计算。旧 Python 桥接仅用于下表中的两项 SDL 对照测试，需安装 pygame。诊断版与常规版可以分目录构建。
+
+```powershell
+cargo build --release --locked --features fci-timing --target-dir target/diagnostic
+```
+
+诊断版的 `wasd`、`xbox` 仍然可以控制机械臂，并保留原来的自动恢复逻辑。只有下列 `probe-zero` 子命令限定为六轴零速度。它会进入真实 FCI 控制，请先确认工作空间清空、现场有人值守、急停可用、机械臂静止且处于 Idle。每次仅选一项，发生错误后停止并检查现场。
+
+| 诊断版参数 | 约 6 秒内的负载 |
+|---|---|
+| `probe-zero baseline 172.16.0.2` | 仅控制通信 |
+| `probe-zero xinput 172.16.0.2` | 使用 Windows 普通 Xbox 模式的 XInput 读取线程 |
+| `probe-zero xbox-noaudio 172.16.0.2` | 旧版 pygame 桥接，关闭混音器 |
+| `probe-zero xbox 172.16.0.2` | 复现旧版的手柄和混音器负载 |
+
+四项测试均忽略运动输入，不连接夹爪、不修改碰撞参数、不自动恢复。测试只模拟输入负载，未执行常规摇杆或键盘运动逻辑。
+
+启用 `fci-timing` 后，控制结束时在当前目录输出 `fci-*.log` 和 `fci-*.csv`。汇总覆盖全部回调，CSV 保存最后 8192 次。首次回调的成功率保留在 CSV 中，汇总从第二次开始。成功率是机器人报告的滚动值。电脑回调间隔、机器人状态序号对应的时间差、回调主体耗时分别为 `local_gap_us`、`robot_period_us`、`callback_ns`。跳过状态序号可能源于库合并积压状态。回调主体耗时不含底层收发、诊断记录和控制会话清理。如果最后一次等待在库内直接失败，CSV 中不会出现下一条回调记录。
+
 ## 说明
 
-- FCI 是 1 kHz 控制接口。`franka_rust` 在 Windows 上不是硬实时系统；程序启动时会尝试提升进程/控制线程优先级，Xbox 桥接以低优先级 50 Hz 运行，实时回调中不加锁、不分配堆内存。Windows 调度或网络抖动仍可能触发原生 `CommunicationConstraintsViolation` 保护停止，这是观察原生安全机制的直观入口。
+- FCI 是 1 kHz 控制接口。`franka_rust` 在 Windows 上不是硬实时系统；程序启动时会尝试提升进程/控制线程优先级，XInput 由独立线程轮询，实时回调仅从原子变量读取手柄状态。Windows 调度或网络抖动仍可能触发原生 `CommunicationConstraintsViolation` 保护停止，这是观察原生安全机制的直观入口。
 - 长期可靠的实时控制建议使用带 PREEMPT_RT 内核的 Linux 主机。
 - 本项目仅用于安全测试/实验，不替代机械臂原有安全系统。

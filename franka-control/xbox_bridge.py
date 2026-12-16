@@ -25,6 +25,10 @@ def emit(payload):
 
 
 pygame.init()
+# The Rust jogger requests joystick input only. Close the unused audio stream
+# before reporting a connected pad, keeping the same SDL input setup.
+if "--no-mixer" in sys.argv[1:]:
+    pygame.mixer.quit()
 joystick = None
 name = ""
 
