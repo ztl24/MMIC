@@ -5,13 +5,14 @@
 //! latest stick/button state; there is no HTTP server or browser UI.
 
 use std::io::{BufRead, BufReader};
+use std::panic::{self, AssertUnwindSafe};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use franka_rust::FrankaEmika;
+use franka_rust::{FrankaEmika, FrankaGripper};
 use robot_behavior::{Robot, RobotResult, behavior::*};
 use serde::Deserialize;
 
@@ -58,6 +59,8 @@ struct PadControls {
     rx: f64,
     ry: f64,
     x: bool,
+    a: bool,
+    b: bool,
     lt: f64,
     rt: f64,
 }
@@ -70,6 +73,7 @@ struct XboxShared {
     /// magnitudes. Read by the 1 kHz control loop without locks or allocation.
     axes_bits: AtomicU64,
     button_bits: AtomicU32,
+    action_bits: AtomicU32,
 }
 
 impl Default for XboxShared {
@@ -79,6 +83,7 @@ impl Default for XboxShared {
             last_update_ms: AtomicU64::new(0),
             axes_bits: AtomicU64::new(0),
             button_bits: AtomicU32::new(0),
+            action_bits: AtomicU32::new(0),
         }
     }
 }
@@ -104,8 +109,10 @@ impl XboxShared {
         buttons |= ((rt * 32767.0).round() as u32) << 17;
         if pad.connected { buttons |= 1; }
         if pad.x { buttons |= 2; }
+        let actions = (if pad.a { 1_u32 } else { 0 }) | (if pad.b { 2_u32 } else { 0 });
         self.axes_bits.store(axes, Ordering::Relaxed);
         self.button_bits.store(buttons, Ordering::Relaxed);
+        self.action_bits.store(actions, Ordering::Relaxed);
         // Release publishes the lock-free copies and the snapshot together.
         self.last_update_ms.store(stamp, Ordering::Release);
     }
@@ -136,6 +143,7 @@ impl XboxShared {
         }
         let axes = self.axes_bits.load(Ordering::Relaxed);
         let buttons = self.button_bits.load(Ordering::Relaxed);
+        let actions = self.action_bits.load(Ordering::Relaxed);
         let age = now_ms().saturating_sub(stamp);
         let connected = buttons & 1 != 0;
         let pad = PadControls {
@@ -144,6 +152,8 @@ impl XboxShared {
             rx: decode_axis(axes >> 32),
             ry: decode_axis(axes >> 48),
             x: buttons & 2 != 0,
+            a: actions & 1 != 0,
+            b: actions & 2 != 0,
             lt: ((buttons >> 2) & 0x7fff) as f64 / 32767.0,
             rt: ((buttons >> 17) & 0x7fff) as f64 / 32767.0,
         };
@@ -231,6 +241,119 @@ const PAD_STALE_MS: u64 = 350;
 /// Jerk is bounded to this multiple of acceleration to keep FCI commands smooth.
 const JERK_FACTOR: f64 = 8.0;
 
+/// A/B automatic sequence limits from XboxArm/mapping.py.
+const ADVANCE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSING_TIMEOUT: Duration = Duration::from_secs(5);
+const RETURN_TIMEOUT: Duration = Duration::from_secs(12);
+const RETURN_TOLERANCE_M: f64 = 0.0001;
+/// Conservative braking fraction used to approach the recorded start hard target.
+const RETURN_BRAKE_FACTOR: f64 = 0.25;
+/// If no Franka Hand is detected, hold during B's closing phase briefly then return.
+const NO_GRIPPER_CLOSE_WAIT: Duration = Duration::from_millis(400);
+/// Franka Hand grasp settings used for B's sustained close state.
+const GRIPPER_CLOSE_WIDTH_M: f64 = 0.0;
+const GRIPPER_CLOSE_SPEED_M_S: f64 = 0.1;
+const GRIPPER_CLOSE_FORCE_N: f64 = 20.0;
+/// Triggers below this are treated as released when checking the neutral pose.
+const TRIGGER_RELEASE_THRESHOLD: f64 = 0.05;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoPhase {
+    Manual,
+    Advance,
+    Closing,
+    Return,
+    Stop,
+}
+
+const GRIPPER_INITIALIZING: u8 = 0;
+const GRIPPER_READY: u8 = 1;
+const GRIPPER_UNAVAILABLE: u8 = 2;
+const GRIPPER_RUNTIME_ERROR: u8 = 3;
+const GRIPPER_RESULT_BUSY: u8 = 0;
+const GRIPPER_RESULT_OK: u8 = 1;
+const GRIPPER_RESULT_ERROR: u8 = 2;
+
+struct GripperShared {
+    status: AtomicU8,
+    close_request: AtomicU32,
+    close_completed: AtomicU32,
+    close_result: AtomicU8,
+    stop_requested: AtomicBool,
+}
+
+impl Default for GripperShared {
+    fn default() -> Self {
+        Self {
+            status: AtomicU8::new(GRIPPER_INITIALIZING),
+            close_request: AtomicU32::new(0),
+            close_completed: AtomicU32::new(0),
+            close_result: AtomicU8::new(GRIPPER_RESULT_BUSY),
+            stop_requested: AtomicBool::new(false),
+        }
+    }
+}
+
+fn spawn_gripper(ip: String, shared: Arc<GripperShared>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let previous_hook = panic::take_hook();
+        panic::set_hook(Box::new(|_| {}));
+        let created = panic::catch_unwind(AssertUnwindSafe(|| FrankaGripper::new(&ip)));
+        panic::set_hook(previous_hook);
+        let mut gripper = match created {
+            Ok(gripper) => gripper,
+            Err(_) => {
+                shared.status.store(GRIPPER_UNAVAILABLE, Ordering::Release);
+                return;
+            }
+        };
+        shared.status.store(GRIPPER_READY, Ordering::Release);
+
+        let mut handled_sequence = 0_u32;
+        loop {
+            if shared.stop_requested.load(Ordering::Acquire) {
+                let _ = gripper.stop();
+                break;
+            }
+            let sequence = shared.close_request.load(Ordering::Acquire);
+            if sequence != handled_sequence {
+                handled_sequence = sequence;
+                let result = match gripper.grasp(
+                    GRIPPER_CLOSE_WIDTH_M,
+                    GRIPPER_CLOSE_SPEED_M_S,
+                    GRIPPER_CLOSE_FORCE_N,
+                ) {
+                    Ok(_) => GRIPPER_RESULT_OK,
+                    Err(_) => GRIPPER_RESULT_ERROR,
+                };
+                shared.close_result.store(result, Ordering::Relaxed);
+                shared.close_completed.store(sequence, Ordering::Release);
+                if result == GRIPPER_RESULT_ERROR {
+                    shared.status.store(GRIPPER_RUNTIME_ERROR, Ordering::Release);
+                    break;
+                }
+                continue;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    })
+}
+
+fn enter_stop(
+    reason: &'static str,
+    stop_reason: &mut &'static str,
+    phase: &mut AutoPhase,
+    finishing: &mut bool,
+    gripper: &GripperShared,
+) {
+    if stop_reason.is_empty() {
+        *stop_reason = reason;
+    }
+    *phase = AutoPhase::Stop;
+    *finishing = true;
+    gripper.stop_requested.store(true, Ordering::Release);
+}
+
 /// Radial deadzone plus linear amplitude scaling outside the deadzone.
 fn stick_radial(x: f64, y: f64) -> (f64, f64) {
     let x = if x.is_finite() { x.clamp(-1.0, 1.0) } else { 0.0 };
@@ -275,6 +398,9 @@ pub fn run(ip: &str) -> RobotResult<()> {
 
     let xbox = Arc::new(XboxShared::default());
     let _bridge = spawn_bridge(xbox.clone());
+    let gripper_ip = std::env::var("FRANKA_GRIPPER_IP").unwrap_or_else(|_| ip.to_string());
+    let gripper = Arc::new(GripperShared::default());
+    let _gripper_thread = spawn_gripper(gripper_ip, gripper.clone());
     let quit = Arc::new(AtomicBool::new(false));
     let raw_guard = crate::wasd::RawModeGuard::new()?;
     let key_listener = crate::wasd::spawn_quit_listener(quit.clone());
@@ -303,6 +429,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
     println!("LS up/down = forward/back (+/-base X), left/right = left/right (+/-base Y)");
     println!("RS up/down = positive/negative tool X rotation, left/right = positive/negative tool Y rotation");
     println!("RT/LT = positive/negative tool Z rotation; X or Q/Esc/Ctrl+C = stop & exit");
+    println!("A = record start + TCP forward, then ADVANCE; B = stop + close gripper + RETURN to start");
     println!(
         "linear {:.1} cm/s @ {:.0} cm/s^2, angular {:.0} deg/s @ {:.0} deg/s^2, deadzone {:.0}%",
         MAX_LINEAR_SPEED_M_S * 100.0,
@@ -311,7 +438,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
         MAX_ANGULAR_ACCEL_DEG_S2,
         STICK_DEADZONE * 100.0
     );
-    println!("no software travel limits, session timeout, mode/velocity preflight or autostop timer");
+    println!("manual mode has no software travel/session limits; A/B automatic phases use reference timeouts");
 
     let mut robot = FrankaEmika::new(ip);
     crate::recover_if_needed(&mut robot)?;
@@ -320,6 +447,14 @@ pub fn run(ip: &str) -> RobotResult<()> {
     let mut velocity = [0.0_f64; 6];
     let mut acceleration = [0.0_f64; 6];
     let mut finishing = false;
+    let mut phase = AutoPhase::Manual;
+    let mut armed = false;
+    let mut previous_pad = PadControls::default();
+    let mut auto_start = [0.0_f64; 3];
+    let mut auto_axis = [0.0_f64; 3];
+    let mut auto_since = Instant::now();
+    let mut close_sequence = 0_u32;
+    let mut stop_reason = "";
     let linear_accel_limit = MAX_LINEAR_ACCEL_M_S2;
     let linear_jerk_limit = linear_accel_limit * JERK_FACTOR;
     let angular_accel_limit = MAX_ANGULAR_ACCEL_DEG_S2.to_radians();
@@ -332,28 +467,194 @@ pub fn run(ip: &str) -> RobotResult<()> {
             period.as_secs_f64().clamp(0.0005, 0.01)
         };
 
-        if quit.load(Ordering::Relaxed) {
-            finishing = true;
+        if quit.load(Ordering::Relaxed) && !finishing {
+            enter_stop("terminal quit", &mut stop_reason, &mut phase, &mut finishing, &gripper);
         }
         let (pad, fresh) = xbox.poll_controls(PAD_STALE_MS);
-        if fresh && pad.x {
-            finishing = true;
+        let a_edge = fresh && pad.a && !previous_pad.a;
+        let b_edge = fresh && pad.b && !previous_pad.b;
+        previous_pad = pad;
+
+        if fresh && pad.x && !finishing {
+            enter_stop("X button pressed", &mut stop_reason, &mut phase, &mut finishing, &gripper);
         }
+
+        let pose_matrix = obs.flange.meas.pose.as_ref().map(|pose| pose.homo());
+        let position = pose_matrix.map(|matrix| [matrix[12], matrix[13], matrix[14]]);
 
         let mut norm_x = 0.0_f64;
         let mut norm_y = 0.0_f64;
         let mut tool_rot = [0.0_f64; 3];
-        if fresh && !finishing {
-            let (lx, ly) = stick_radial(pad.lx, pad.ly);
-            let (rx, ry) = stick_radial(pad.rx, pad.ry);
-            // SDL raw axes are positive toward down/right.
-            norm_x = -ly;
-            norm_y = -lx;
-            tool_rot = [-ry, rx, pad.rt - pad.lt];
+        let mut target_linear = [0.0_f64; 3];
+
+        if phase == AutoPhase::Manual {
+            if !fresh {
+                armed = false;
+            } else if !finishing {
+                let (slx, sly) = stick_radial(pad.lx, pad.ly);
+                let (srx, sry) = stick_radial(pad.rx, pad.ry);
+                let neutral = slx == 0.0
+                    && sly == 0.0
+                    && srx == 0.0
+                    && sry == 0.0
+                    && !pad.a
+                    && !pad.b
+                    && pad.lt < TRIGGER_RELEASE_THRESHOLD
+                    && pad.rt < TRIGGER_RELEASE_THRESHOLD;
+                if !armed {
+                    armed = neutral;
+                } else if a_edge && !pad.b {
+                    if let (Some(matrix), Some(start)) = (pose_matrix, position) {
+                        let forward = [matrix[8], matrix[9], matrix[10]];
+                        let length = forward[0].hypot(forward[1]).hypot(forward[2]);
+                        if length.is_finite() && length > 1e-9 {
+                            auto_axis = [forward[0] / length, forward[1] / length, forward[2] / length];
+                            auto_start = start;
+                            auto_since = Instant::now();
+                            phase = AutoPhase::Advance;
+                        } else {
+                            enter_stop("invalid TCP forward axis at A", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                        }
+                    } else {
+                        enter_stop("pose unavailable at A", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                    }
+                } else if pad.b {
+                    // B without A's recorded start does nothing; suppress manual input while held.
+                } else {
+                    // SDL raw axes are positive toward down/right.
+                    norm_x = -sly;
+                    norm_y = -slx;
+                    tool_rot = [-sry, srx, pad.rt - pad.lt];
+                }
+            }
         }
 
-        let desired_x = norm_x.clamp(-1.0, 1.0) * MAX_LINEAR_SPEED_M_S;
-        let desired_y = norm_y.clamp(-1.0, 1.0) * MAX_LINEAR_SPEED_M_S;
+        if phase == AutoPhase::Advance {
+            if !fresh {
+                enter_stop("controller stale during ADVANCE", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            } else if auto_since.elapsed() >= ADVANCE_TIMEOUT {
+                enter_stop("ADVANCE timeout", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            } else if position.is_none() {
+                enter_stop("pose unavailable during ADVANCE", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            } else if b_edge {
+                phase = AutoPhase::Closing;
+                auto_since = Instant::now();
+                close_sequence = 0;
+            }
+        }
+
+        if phase == AutoPhase::Closing {
+            if !fresh {
+                enter_stop("controller stale during CLOSING", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            } else if auto_since.elapsed() >= CLOSING_TIMEOUT {
+                enter_stop("CLOSING timeout", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            } else if position.is_none() {
+                enter_stop("pose unavailable during CLOSING", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            } else {
+                match gripper.status.load(Ordering::Acquire) {
+                    GRIPPER_READY => {
+                        if close_sequence == 0 {
+                            close_sequence = gripper.close_request.fetch_add(1, Ordering::AcqRel) + 1;
+                        }
+                        if gripper.close_completed.load(Ordering::Acquire) == close_sequence {
+                            match gripper.close_result.load(Ordering::Relaxed) {
+                                GRIPPER_RESULT_OK => {
+                                    phase = AutoPhase::Return;
+                                    auto_since = Instant::now();
+                                }
+                                GRIPPER_RESULT_ERROR => {
+                                    enter_stop("gripper close failed", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    GRIPPER_UNAVAILABLE => {
+                        if auto_since.elapsed() >= NO_GRIPPER_CLOSE_WAIT {
+                            phase = AutoPhase::Return;
+                            auto_since = Instant::now();
+                        }
+                    }
+                    GRIPPER_INITIALIZING => {}
+                    _ => {
+                        enter_stop("gripper runtime error", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                    }
+                }
+            }
+        }
+
+        if phase == AutoPhase::Return {
+            if !fresh {
+                enter_stop("controller stale during RETURN", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            } else if auto_since.elapsed() >= RETURN_TIMEOUT {
+                enter_stop("RETURN timeout", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            } else if let Some(current) = position {
+                let delta = [
+                    current[0] - auto_start[0],
+                    current[1] - auto_start[1],
+                    current[2] - auto_start[2],
+                ];
+                let distance = delta[0].hypot(delta[1]).hypot(delta[2]);
+                let along = delta[0] * auto_axis[0] + delta[1] * auto_axis[1] + delta[2] * auto_axis[2];
+                let lateral = [
+                    delta[0] - along * auto_axis[0],
+                    delta[1] - along * auto_axis[1],
+                    delta[2] - along * auto_axis[2],
+                ];
+                let lateral_distance = lateral[0].hypot(lateral[1]).hypot(lateral[2]);
+                if distance <= RETURN_TOLERANCE_M {
+                    phase = AutoPhase::Manual;
+                    armed = false;
+                } else if !distance.is_finite()
+                    || lateral_distance > RETURN_TOLERANCE_M
+                    || along <= 0.0
+                {
+                    enter_stop("RETURN deviated from path or crossed start", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+                } else {
+                    let remaining = (along - RETURN_TOLERANCE_M).max(0.0);
+                    let speed = (2.0
+                        * MAX_LINEAR_ACCEL_M_S2
+                        * RETURN_BRAKE_FACTOR
+                        * remaining)
+                        .sqrt()
+                        .min(MAX_LINEAR_SPEED_M_S);
+                    target_linear = [
+                        -auto_axis[0] * speed,
+                        -auto_axis[1] * speed,
+                        -auto_axis[2] * speed,
+                    ];
+                }
+            } else {
+                enter_stop("pose unavailable during RETURN", &mut stop_reason, &mut phase, &mut finishing, &gripper);
+            }
+        }
+
+        match phase {
+            AutoPhase::Manual => {
+                if !finishing {
+                    target_linear[0] = norm_x.clamp(-1.0, 1.0) * MAX_LINEAR_SPEED_M_S;
+                    target_linear[1] = norm_y.clamp(-1.0, 1.0) * MAX_LINEAR_SPEED_M_S;
+                    target_linear[2] = 0.0;
+                }
+            }
+            AutoPhase::Advance => {
+                if !finishing {
+                    target_linear = [
+                        auto_axis[0] * MAX_LINEAR_SPEED_M_S,
+                        auto_axis[1] * MAX_LINEAR_SPEED_M_S,
+                        auto_axis[2] * MAX_LINEAR_SPEED_M_S,
+                    ];
+                }
+            }
+            AutoPhase::Closing | AutoPhase::Stop => {
+                target_linear = [0.0; 3];
+            }
+            AutoPhase::Return => {
+                if finishing {
+                    target_linear = [0.0; 3];
+                }
+            }
+        }
 
         let max_angular_speed = MAX_ANGULAR_SPEED_DEG_S.to_radians();
         let tool_w = [
@@ -363,7 +664,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
         ];
         let base_w = if tool_rot == [0.0; 3] {
             [0.0; 3]
-        } else if let Some(matrix) = obs.flange.meas.pose.as_ref().map(|pose| pose.homo()) {
+        } else if let Some(matrix) = pose_matrix {
             [
                 matrix[0] * tool_w[0] + matrix[4] * tool_w[1] + matrix[8] * tool_w[2],
                 matrix[1] * tool_w[0] + matrix[5] * tool_w[1] + matrix[9] * tool_w[2],
@@ -376,7 +677,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
         (velocity[0], acceleration[0]) = track_axis(
             velocity[0],
             acceleration[0],
-            desired_x,
+            target_linear[0],
             linear_accel_limit,
             linear_jerk_limit,
             dt,
@@ -384,13 +685,19 @@ pub fn run(ip: &str) -> RobotResult<()> {
         (velocity[1], acceleration[1]) = track_axis(
             velocity[1],
             acceleration[1],
-            desired_y,
+            target_linear[1],
             linear_accel_limit,
             linear_jerk_limit,
             dt,
         );
-        velocity[2] = 0.0;
-        acceleration[2] = 0.0;
+        (velocity[2], acceleration[2]) = track_axis(
+            velocity[2],
+            acceleration[2],
+            target_linear[2],
+            linear_accel_limit,
+            linear_jerk_limit,
+            dt,
+        );
         for axis in 0..3 {
             let index = 3 + axis;
             (velocity[index], acceleration[index]) = track_axis(
@@ -403,7 +710,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
             );
         }
 
-        let linear_speed = velocity[0].hypot(velocity[1]);
+        let linear_speed = velocity[0].hypot(velocity[1]).hypot(velocity[2]);
         let angular_speed = velocity[3].hypot(velocity[4]).hypot(velocity[5]);
         let peak_accel = acceleration.iter().fold(0.0_f64, |max, value| max.max(value.abs()));
         let done = finishing
@@ -417,6 +724,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
         (velocity, done)
     });
 
+    gripper.stop_requested.store(true, Ordering::Release);
     quit.store(true, Ordering::Relaxed);
     let _ = key_listener.join();
     drop(raw_guard);
@@ -424,6 +732,9 @@ pub fn run(ip: &str) -> RobotResult<()> {
     match outcome {
         Ok(()) => {
             let after = robot.read_state()?;
+            if !stop_reason.is_empty() {
+                println!("auto sequence stop reason: {stop_reason}");
+            }
             println!("session ended (robot_mode: {:?})", after.robot_mode);
             println!("last_motion_errors: {:?}", after.last_motion_errors);
             Ok(())
