@@ -8,6 +8,8 @@ pub(super) struct Choice {
 }
 
 impl Choice {
+    pub const COUNT: u8 = 5; // Standard plus four challenge modes.
+
     pub fn speed_limit(self) -> f64 {
         if self.id == 0 { MAX_LINEAR_SPEED_M_S } else { 0.060 }
     }
@@ -120,27 +122,20 @@ impl Feel {
                     *v += gain * (r - *v);
                 }
             }
-            2 | 5 | 6 => {
+            2 => {
                 // Hand off at the last smoothed command in either direction.
                 // A cleared spring (brake/lift) cannot restart on neutral input.
                 let driven = !zero;
-                if mode.id == 2 && driven != self.spring_driven {
+                if driven != self.spring_driven {
                     self.spring_driven = driven;
                     self.error = [0.; 2];
                     self.v = limit(command, speed);
                 }
                 // Virtual target integrates LS. Bounded target lead limits catch-up after saturation.
-                let (omega, zeta) = match mode.id {
-                    2 if zero => self.free_spring(),
-                    2 => (8., 0.3),
-                    5 => (8., 2.),
-                    _ => (8., 0.2),
-                };
-                // Heavy mode needs 2ζv/ω of lead to reach the full speed.
-                let lead = if mode.id == 5 { 2. * zeta * speed / omega } else { 0.020 };
+                let (omega, zeta) = if zero { self.free_spring() } else { (8., 0.3) };
                 for (i, r) in req.iter().enumerate() {
                     self.error[i] =
-                        (self.error[i] + (r - self.v[i]) * dt).clamp(-lead, lead);
+                        (self.error[i] + (r - self.v[i]) * dt).clamp(-0.020, 0.020);
                     self.v[i] +=
                         dt * (omega * omega * self.error[i] - 2. * zeta * omega * self.v[i]);
                 }

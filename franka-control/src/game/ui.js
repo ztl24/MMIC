@@ -3,13 +3,11 @@ const $=id=>document.getElementById(id);
 const txt=(id,value)=>{if($(id).textContent!==String(value))$(id).textContent=value};
 const html=(id,value)=>{if($(id)._last!==value){$(id).innerHTML=value;$(id)._last=value}};
 const modes=[
- ["标准","直接跟随","比例映射","v = K u","左摇杆直接给出目标速度，作为其他六档的对照。","#008977","M1 23H23V5H79V23H99"],
+ ["标准","直接跟随","比例映射","v = K u","左摇杆直接给出目标速度，作为四种挑战模式的对照。","#008977","M1 23H23V5H79V23H99"],
  ["冰面","提前收杆","一阶惯性","T dv/dt + v = K u","回中后仍会滑行。时间常数 T = 0.5 s。","#3175ba","M1 23H11C18 1 40 4 52 4C58 22 76 23 99 23"],
  ["弹簧","随速回摆","变阻尼弹簧","x″ + 2ζΩx′ + Ω²x = 0","松杆时移动越快，回摆越大。想停得准，先慢慢收杆。","#9260bd","M1 24C11 24 13 -6 25 5S37 23 47 15 58 8 68 12 78 13 99 12"],
  ["太空","反推制动","双积分","dv/dt = K u","满推加速度 12 mm/s²。回中后最多漂移 1.5 s 再减速。","#d88029","M1 23H13L38 5H80L97 23"],
- ["延迟","预判动作","纯滞后","v(t) = K u(t − 0.3)","水平输入延迟 300 ms。提前收杆，留出减速距离。","#bb5478","M1 23H36V5H76V23H99"],
- ["重载","持续推动","过阻尼响应","Ω² / (s² + 2ζΩs + Ω²)","Ω = 8 rad/s，ζ = 2。比较起步到达目标的时间。","#507288","M1 23C25 23 28 5 99 5"],
- ["共振","感受节奏","受迫振动","Ω² / (s² + 2ζΩs + Ω²)","Ω = 8 rad/s，ζ = 0.2。比较小幅往复时的振幅。","#008f8d","M1 14Q8 9 15 14T28 14Q36 1 43 14T58 14Q66 -9 73 14T88 14Q93 5 99 14"]
+ ["延迟","预判动作","纯滞后","v(t) = K u(t − 0.3)","水平输入延迟 300 ms。提前收杆，留出减速距离。","#bb5478","M1 23H36V5H76V23H99"]
 ];
 const names={live:"实机 · Xbox",keyboard:"离线 · 键盘",pad:"离线 · Xbox"};
 let kind="",f,last=0,history=[],frozen=null,reference=null,engineering=false,wasClosed=false;
@@ -129,7 +127,7 @@ function render(){
  $("progress").style.setProperty("--pct",Math.min(100,f.hold*200)+"%");
  txt("px",mm(f.pos[0]));txt("py",mm(f.pos[1]));txt("pz",mm(f.pos[2]));txt("theta",(f.angle*180/Math.PI).toFixed(0)+"°");
  html("keylist",keys.map(([text,p,k])=>'<div class="row"><span>'+text+'</span><kbd>'+key(p,k)+'</kbd></div>').join(""));
- for(let i=0;i<7;i++)$("m"+i).className="mode"+(i===id?" current":"")+(sel===i?" preview":"");
+ for(let i=0;i<modes.length;i++)$("m"+i).className="mode"+(i===id?" current":"")+(sel===i?" preview":"");
  txt("desc",modes[sel??id][4]);
  txt("baseReadout","基座 XYZ　"+f.base_mm.map(v=>v.toFixed(1)).join(" / ")+" mm　·　手动升降，无桌面限位。松杆可能有余动，按 "+key("RB","空格")+" 制动。");
  txt("attempts","完整开爪 "+f.deliveries+" 次 · 入箱人工计分");

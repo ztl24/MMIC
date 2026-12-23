@@ -149,24 +149,16 @@ fn ice_and_space_have_different_release_dynamics() {
 }
 
 #[test]
-fn second_order_peak_rise_and_resonance() {
-    fn response(id: u8, sine: bool) -> (f64, f64) {
-        let mut feel = Feel::default();
-        let mode = Choice { id };
-        let input = 0.009 / mode.speed_limit(); // Same 9 mm/s stimulus across speed limits.
-        let mut peak = 0f64;
-        let mut early = 0.;
-        for n in 0..8000 {
-            let amp = if sine { (n as f64 * 0.008).sin() } else { 1. };
-            let v = feel.tick(mode, [amp * input, 0.], [0.; 2], 0.001)[0];
-            if !sine || n > 3000 { peak = peak.max(v); }
-            if n == 400 { early = v; }
-        }
-        (peak, early)
+fn spring_step_response_peak() {
+    let mut feel = Feel::default();
+    let mode = Choice { id: 2 };
+    let input = 0.009 / mode.speed_limit();
+    let mut peak = 0f64;
+    for _ in 0..8000 {
+        let v = feel.tick(mode, [input, 0.], [0.; 2], 0.001)[0];
+        peak = peak.max(v);
     }
-    assert!((0.012..0.013).contains(&response(2, false).0));
-    assert!((0.004..0.006).contains(&response(5, false).1));
-    assert!((0.021..0.024).contains(&response(6, true).0));
+    assert!((0.012..0.013).contains(&peak));
 }
 
 #[test]
@@ -316,7 +308,7 @@ fn easing_stick_mid_ramp_keeps_command_jerk_bounded() {
 fn all_modes_slew_each_command_axis_through_reversals_braking_and_exit() {
     let forward = PadControls { ly: -1., lx: -0.5, rt: 1., ..bare() };
     let reverse = PadControls { ly: 1., lx: 0.5, lt: 1., ..bare() };
-    for id in 0..=6 {
+    for id in 0..Choice::COUNT {
         let mut r = Rig::new();
         // A tilted tool makes a trigger affect all three angular components.
         r.pose[..12].copy_from_slice(&[
@@ -380,7 +372,7 @@ fn all_modes_slew_each_command_axis_through_reversals_braking_and_exit() {
 
 #[test]
 fn horizontal_speed_limit_holds_at_full_stick_and_through_turns() {
-    for id in 0..=6 {
+    for id in 0..Choice::COUNT {
         let mut r = Rig::new();
         let limit = if id == 0 { 0.030 } else { 0.060 };
         assert_eq!(r.choose(id).horizontal_limit_mm_s, limit * 1000.);
@@ -402,7 +394,7 @@ fn horizontal_speed_limit_holds_at_full_stick_and_through_turns() {
 
 #[test]
 fn manual_all_modes_allow_vertical_jog_without_alignment_or_return() {
-    for id in 0..=6 {
+    for id in 0..Choice::COUNT {
         let mut r = Rig::new();
         assert_eq!(r.choose(id).mode.id, id);
         let xy = r.go(PadControls { ly: -1., ..bare() }, 1200);
@@ -517,7 +509,7 @@ fn preview_cancel_commit_and_ignore_vertical_dpad() {
     }
     let f = r.go(PadControls { dpleft: true, ..bare() }, 1200);
     assert_eq!(f.mode.id,0);
-    assert_eq!(f.preview.unwrap().id,6);
+    assert_eq!(f.preview.unwrap().id, 4);
     r.go(PadControls { back: true, ..bare() }, 10);
     assert_eq!(r.go(bare(),130).mode.id,0);
     r.go(PadControls { dpright: true, ..bare() }, 50);
@@ -675,15 +667,15 @@ fn brake_lift_and_exit_cancel_spring_without_replaying_it() {
 }
 
 #[test]
-fn six_modes_settle_and_switch_without_residual_motion() {
-    for id in 1..=6 {
+fn challenge_modes_settle_and_switch_without_residual_motion() {
+    for id in 1..Choice::COUNT {
         let mut r = Rig::new();
         assert_eq!(r.choose(id).mode.id,id);
         r.go(PadControls { lx: 1., ..bare() }, 500);
         let f = r.go(bare(), 8000);
         assert!(f.ready && f.pos[1]< -0.001,"mode {id} ready {}",f.ready);
         let n = r.choose(1);
-        assert_eq!(n.mode.id,(id+1)%7);
+        assert_eq!(n.mode.id, (id + 1) % Choice::COUNT);
         assert_eq!(n.pos,f.pos);
     }
 }
@@ -723,28 +715,6 @@ fn invalid_pose_or_interrupted_hand_stops_the_session() {
         assert!(!r.grip.open_requested.load(Ordering::Acquire));
     }
 }
-
-#[test]
-fn fixed_amplitude_frequency_sweep() {
-    fn gain(omega: f64) -> f64 {
-        let mut f = Feel::default();
-        let mode = Choice { id: 6 };
-        let mut energy = [0.; 2];
-        for i in 0..16000 {
-            // 1 mm virtual position sine, differentiated into the velocity input.
-            let v = 0.001 * omega * (omega * i as f64 * 0.001).cos();
-            let out = f.tick(mode, [v / mode.speed_limit(), 0.], [0.; 2], 0.001);
-            if i >= 6000 { energy[0] += v * v; energy[1] += out[0] * out[0]; }
-        }
-        (energy[1] / energy[0]).sqrt()
-    }
-    let sweep = [2., 4., 6., 7.7, 8., 10., 12., 16.].map(gain);
-    let peak = sweep.iter().copied().fold(0., f64::max);
-    println!("Sampled resonance peak: {peak:.3}");
-    assert!((2.4..2.7).contains(&peak));
-    assert!(sweep[3] > sweep[1] && sweep[3] > sweep[6]);
-}
-
 
 #[test]
 fn aim_metrics_only_measure_accepted_stick_inputs() {

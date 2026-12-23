@@ -1,4 +1,4 @@
-//! Manual six-mode game and independent Xbox and WASD control.
+//! Manual five-mode game and independent Xbox and WASD control.
 #[cfg(feature = "fci-timing")]
 mod timing;
 mod console;
@@ -14,7 +14,7 @@ const DEFAULT_ROBOT_IP: &str = "172.16.0.2";
 const USAGE: &str = "usage:
   franka-control manual-demo          offline keyboard
   franka-control manual-demo --pad    offline Xbox
-  franka-control manual <robot_ip>    live six-mode game (IPv4)
+  franka-control manual <robot_ip>    live five-mode game (IPv4)
   franka-control xbox [robot_ip]      direct Xbox control
   franka-control wasd [robot_ip]      live XY jog (W/A/S/D, Q/Esc/Ctrl+C quit)
   franka-control pad-test             offline direct Xbox check

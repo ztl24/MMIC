@@ -219,7 +219,8 @@ impl Game {
             self.brake();
         } else {
             if left != right {
-                choice.id = (choice.id + if left { 6 } else { 1 }) % 7;
+                let step = if left { Choice::COUNT - 1 } else { 1 };
+                choice.id = (choice.id + step) % Choice::COUNT;
             }
             self.preview = Some(choice);
         }
