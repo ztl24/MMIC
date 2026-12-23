@@ -7,6 +7,23 @@ use Phase::*;
 
 const MIN_DT: f64 = 0.0005;
 
+// During a turn one axis can still accelerate while the other picks up speed.
+// Reserve room for each axis to ramp its acceleration to zero at bounded jerk.
+// Constrain the target before smoothing, never clip a smoothed command.
+fn turn_target(v: &[f64; 6], a: &[f64; 6], mut xy: [f64; 2], limit: f64, dt: f64) -> [f64; 2] {
+    let jerk = MAX_LINEAR_ACCEL_M_S2 * JERK_FACTOR;
+    let reserve = [0, 1].map(|i| {
+        let braking = a[i].signum() * (a[i].abs() - jerk * dt).max(0.);
+        let next = v[i] + braking * dt;
+        next.abs().max((next + braking * braking.abs() / (2. * jerk)).abs())
+    });
+    for i in 0..2 {
+        let room = (limit * limit - reserve[1 - i].powi(2)).max(0.).sqrt();
+        xy[i] = xy[i].clamp(-room, room);
+    }
+    xy
+}
+
 /// Slew one game velocity component. Keep the original approach curve, but
 /// never overwrite the acceleration when the target crosses our trajectory.
 fn smooth_axis(v: f64, a: f64, target: f64, max_a: f64, dt: f64) -> (f64, f64) {
@@ -76,6 +93,7 @@ pub struct Frame {
     pub stats: AimStats,
     pub phase: Phase,
     pub mode: Choice,
+    pub horizontal_limit_mm_s: f64,
     pub preview: Option<Choice>,
     pub ready: bool,
     pub braking: bool,
@@ -186,11 +204,10 @@ impl Game {
 
     fn selection(&mut self, p: PadControls, old: PadControls, neutral: bool)
         -> bool {
-        let edge =
-            [p.dpleft && !old.dpleft, p.dpright && !old.dpright,
-                    p.dpup && !old.dpup, p.dpdown && !old.dpdown];
+        let left = p.dpleft && !old.dpleft;
+        let right = p.dpright && !old.dpright;
         if self.preview.is_none() &&
-                (!neutral || self.still < 0.10 || !edge.contains(&true)) {
+                (!neutral || self.still < 0.10 || left == right) {
             return false;
         }
         let mut choice = self.preview.unwrap_or(self.mode);
@@ -201,11 +218,9 @@ impl Game {
             }
             self.brake();
         } else {
-            if edge[0] != edge[1] {
-                choice.id = (choice.id + if edge[0] { 6 } else { 1 }) % 7;
+            if left != right {
+                choice.id = (choice.id + if left { 6 } else { 1 }) % 7;
             }
-            if edge[2] != edge[3] { choice.assist = edge[2]; }
-            if choice.id == 0 { choice.assist = false; }
             self.preview = Some(choice);
         }
         true
@@ -296,7 +311,9 @@ impl Game {
             } else {
                 self.stats.input(self.elapsed, input);
                 let outgoing = [self.v[0], self.v[1]];
-                target[..2].copy_from_slice(&self.feel.tick(self.mode, input, outgoing, dt));
+                let xy = self.feel.tick(self.mode, input, outgoing, dt);
+                let xy = turn_target(&self.v, &self.acc, xy, self.mode.speed_limit(), dt);
+                target[..2].copy_from_slice(&xy);
                 let lt = p.lt >= TRIGGER_RELEASE_THRESHOLD;
                 let rt = p.rt >= TRIGGER_RELEASE_THRESHOLD;
                 if lt != rt && let Some(m) = pose {
@@ -321,6 +338,7 @@ impl Game {
             stats: self.stats,
             phase: self.phase,
             mode: self.mode,
+            horizontal_limit_mm_s: self.mode.speed_limit() * 1000.,
             preview: self.preview,
             ready: self.still >= 0.1 && self.armed && idle && !p.lb,
             braking: !self.armed,

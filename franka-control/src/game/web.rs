@@ -74,8 +74,7 @@ impl Monitor {
             rb: on(11),
             dpleft: on(12),
             dpright: on(13),
-            dpup: on(14),
-            dpdown: on(15),
+            // Keep the keyboard protocol's original Enter, Backspace and R bits.
             start: on(16),
             back: on(17),
             ..Default::default()

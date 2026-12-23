@@ -134,19 +134,14 @@ fn button_round_trip() {
 
 #[test]
 fn ice_and_space_have_different_release_dynamics() {
-    for (id, assist) in [(1, false), (1, true), (3, false), (3, true)] {
-        let m = Choice { id, assist };
+    for id in [1, 3] {
+        let m = Choice { id };
         let mut f = Feel::default();
         let mut speed = 0.;
         for _ in 0..1000 { speed = f.tick(m, [0.5, 0.], [0.; 2], 0.001)[0]; }
         let mut end = 0.;
         for _ in 0..500 { end = f.tick(m, [0., 0.], [0.; 2], 0.001)[0]; }
-        let ratio =
-            match (id, assist) {
-                (1, true) => (-2.5_f64).exp(),
-                (3, false) => 1.,
-                _ => (-1_f64).exp(),
-            };
+        let ratio = if id == 1 { (-1_f64).exp() } else { 1. };
         assert!((end/speed-ratio).abs()<0.002);
         for _ in 0..5000 { f.tick(m, [0., 0.], [0.; 2], 0.001); }
         assert!(f.quiet());
@@ -155,39 +150,42 @@ fn ice_and_space_have_different_release_dynamics() {
 
 #[test]
 fn second_order_peak_rise_and_resonance() {
-    fn response(id: u8, assist: bool, sine: bool) -> (f64, f64) {
+    fn response(id: u8, sine: bool) -> (f64, f64) {
         let mut feel = Feel::default();
+        let mode = Choice { id };
+        let input = 0.009 / mode.speed_limit(); // Same 9 mm/s stimulus across speed limits.
         let mut peak = 0f64;
         let mut early = 0.;
         for n in 0..8000 {
             let amp = if sine { (n as f64 * 0.008).sin() } else { 1. };
-            let v =
-                feel.tick(Choice { id, assist }, [amp * 0.2, 0.], [0.; 2], 0.001)[0];
+            let v = feel.tick(mode, [amp * input, 0.], [0.; 2], 0.001)[0];
             if !sine || n > 3000 { peak = peak.max(v); }
             if n == 400 { early = v; }
         }
         (peak, early)
     }
-    assert!(response(2,false,false).0>0.008);
-    assert!(response(2,true,false).0<=0.00601);
-    assert!(response(5,false,false).1<response(5,true,false).1*0.70);
-    assert!(response(6,false,true).0>2.*response(6,true,true).0);
+    assert!((0.012..0.013).contains(&response(2, false).0));
+    assert!((0.004..0.006).contains(&response(5, false).1));
+    assert!((0.021..0.024).contains(&response(6, true).0));
 }
 
 #[test]
 fn variable_dt_delay_preserves_impulse_area() {
     let mut f = Feel::default();
+    let mode = Choice { id: 4 };
+    let mut input_area = 0.;
     let mut time = 0.;
     let mut area = 0.;
     for k in 0..2000 {
         let dt = [0.0005, 0.001, 0.002, 0.004][k % 4];
         let sign = if time < 0.10 { 1. } else { 0. };
-        let v = f.tick(Choice { id: 4, assist: true }, [sign, 0.], [0.; 2], dt);
+        input_area += sign * dt * mode.speed_limit();
+        let v = f.tick(mode, [sign, 0.], [0.; 2], dt);
         time += dt;
         if time <= 0.299 { assert_eq!(v,[0.;2]); assert!(!f.quiet()); }
         area += dt * v[0];
     }
-    assert!((area-0.003).abs()<0.00013);
+    assert!((area - input_area).abs() < 1e-10);
     assert!(f.quiet());
 }
 
@@ -319,71 +317,86 @@ fn all_modes_slew_each_command_axis_through_reversals_braking_and_exit() {
     let forward = PadControls { ly: -1., lx: -0.5, rt: 1., ..bare() };
     let reverse = PadControls { ly: 1., lx: 0.5, lt: 1., ..bare() };
     for id in 0..=6 {
-        for assist in [false, true] {
-            if id == 0 && assist { continue; }
-            let mut r = Rig::new();
-            // A tilted tool makes a trigger affect all three angular components.
-            r.pose[..12].copy_from_slice(&[
-                0.8, 0.6, 0., 0., 0.48, -0.64, 0.6, 0., 0.36, -0.48, -0.8, 0.,
-            ]);
-            r.go(bare(), 250);
-            r.choose(id);
-            if assist {
-                r.go(PadControls { dpup: true, ..bare() }, 20);
-                r.go(PadControls { start: true, ..bare() }, 20);
-            }
-            assert_eq!(r.go(bare(), 200).mode, Choice { id, assist });
-            let mut v = [0.; 6];
-            let mut a = [0.; 6];
-            let mut moved = [false; 6];
-            let mut done = false;
-            for i in 0..5200 {
-                let p = match i {
-                    0..600 => forward,
-                    600..1040 => reverse,
-                    1040..1190 => PadControls { lb: true, ..forward },
-                    1190..1370 => PadControls { ry: 1., ..bare() },
-                    1370..1510 => PadControls { ry: -1., ..bare() },
-                    1510..1540 => PadControls { rb: true, ..bare() },
-                    1540..3200 => bare(),
-                    3200..3700 => forward,
-                    _ => PadControls { x: true, ..bare() },
+        let mut r = Rig::new();
+        // A tilted tool makes a trigger affect all three angular components.
+        r.pose[..12].copy_from_slice(&[
+            0.8, 0.6, 0., 0., 0.48, -0.64, 0.6, 0., 0.36, -0.48, -0.8, 0.,
+        ]);
+        r.go(bare(), 250);
+        r.choose(id);
+        assert_eq!(r.go(bare(), 200).mode, Choice { id });
+        let mut v = [0.; 6];
+        let mut a = [0.; 6];
+        let mut moved = [false; 6];
+        let mut done = false;
+        for i in 0..5200 {
+            let p = match i {
+                0..600 => forward,
+                600..1040 => reverse,
+                1040..1190 => PadControls { lb: true, ..forward },
+                1190..1370 => PadControls { ry: 1., ..bare() },
+                1370..1510 => PadControls { ry: -1., ..bare() },
+                1510..1540 => PadControls { rb: true, ..bare() },
+                1540..3200 => bare(),
+                3200..3700 => forward,
+                _ => PadControls { x: true, ..bare() },
+            };
+            let period = match i % 157 {
+                30 => Duration::from_micros(500),
+                31 => 5 * T,
+                _ => T,
+            };
+            let dt = period.as_secs_f64();
+            let f = r.game.tick(p, true, Some(r.pose), period, &r.grip, false);
+            for axis in 0..6 {
+                let (max_v, max_a) = if axis < 3 {
+                    (if axis == 2 { MAX_VERTICAL_SPEED_M_S } else { f.mode.speed_limit() }, MAX_LINEAR_ACCEL_M_S2)
+                } else {
+                    (MAX_ANGULAR_SPEED_DEG_S.to_radians(), MAX_ANGULAR_ACCEL_DEG_S2.to_radians())
                 };
-                let period = match i % 157 {
-                    30 => Duration::from_micros(500),
-                    31 => 5 * T,
-                    _ => T,
-                };
-                let dt = period.as_secs_f64();
-                let f = r.game.tick(p, true, Some(r.pose), period, &r.grip, false);
-                for axis in 0..6 {
-                    let (max_v, max_a) = if axis < 3 {
-                        (MAX_LINEAR_SPEED_M_S, MAX_LINEAR_ACCEL_M_S2)
-                    } else {
-                        (MAX_ANGULAR_SPEED_DEG_S.to_radians(), MAX_ANGULAR_ACCEL_DEG_S2.to_radians())
-                    };
-                    let next_a = (f.command[axis] - v[axis]) / dt;
-                    let jerk = (next_a - a[axis]) / dt;
-                    assert!(f.command[axis].abs() <= max_v + 1e-12);
-                    assert!(next_a.abs() <= max_a + 1e-10);
-                    assert!(jerk.abs() <= max_a * JERK_FACTOR + 1e-8,
-                        "mode {id}, assist {assist}, tick {i}, axis {axis}, jerk {jerk}");
-                    moved[axis] |= f.command[axis] != 0.;
-                    a[axis] = next_a;
-                }
-                v = f.command;
-                if i == 3199 { assert!(f.ready && v == [0.; 6]); }
-                if i == 3699 { assert_ne!(v, [0.; 6]); }
-                if f.done {
-                    assert!(i > 3700);
-                    assert_eq!(v, [0.; 6]);
-                    assert_eq!(a, [0.; 6]);
-                    done = true;
-                    break;
-                }
+                let next_a = (f.command[axis] - v[axis]) / dt;
+                let jerk = (next_a - a[axis]) / dt;
+                assert!(f.command[axis].abs() <= max_v + 1e-12);
+                assert!(next_a.abs() <= max_a + 1e-10);
+                assert!(jerk.abs() <= max_a * JERK_FACTOR + 1e-8,
+                    "mode {id}, tick {i}, axis {axis}, jerk {jerk}");
+                moved[axis] |= f.command[axis] != 0.;
+                a[axis] = next_a;
             }
-            assert!(done && moved.iter().all(|&m| m));
+            v = f.command;
+            if i == 3199 { assert!(f.ready && v == [0.; 6]); }
+            if i == 3699 { assert_ne!(v, [0.; 6]); }
+            if f.done {
+                assert!(i > 3700);
+                assert_eq!(v, [0.; 6]);
+                assert_eq!(a, [0.; 6]);
+                done = true;
+                break;
+            }
         }
+        assert!(done && moved.iter().all(|&m| m));
+    }
+}
+
+#[test]
+fn horizontal_speed_limit_holds_at_full_stick_and_through_turns() {
+    for id in 0..=6 {
+        let mut r = Rig::new();
+        let limit = if id == 0 { 0.030 } else { 0.060 };
+        assert_eq!(r.choose(id).horizontal_limit_mm_s, limit * 1000.);
+        for (lx, ly) in [(0., -1.), (-1., -1.), (-1., 0.), (1., 1.)] {
+            let mut speed = 0.;
+            // Space retains its 12 mm/s² thrust and needs longer to turn at full speed.
+            let ticks = if id == 3 { 20000 } else { 12000 };
+            for _ in 0..ticks {
+                let f = r.go(PadControls { lx, ly, ..bare() }, 1);
+                speed = f.command[0].hypot(f.command[1]);
+                assert!(speed <= limit + 1e-12, "mode {id}, speed {speed}");
+            }
+            assert!((speed - limit).abs() < 0.00001, "mode {id}, speed {speed}");
+        }
+        let lift = r.go(PadControls { ry: -1., ..bare() }, 1500);
+        assert_eq!(lift.command[2], 0.030);
     }
 }
 
@@ -497,8 +510,11 @@ fn manual_requires_neutral_and_rejects_conflicts_and_stale_input() {
 }
 
 #[test]
-fn preview_cancel_and_commit_assistance() {
+fn preview_cancel_commit_and_ignore_vertical_dpad() {
     let mut r = Rig::new();
+    for p in [PadControls { dpup: true, ..bare() }, PadControls { dpdown: true, ..bare() }] {
+        assert!(r.go(p, 50).preview.is_none());
+    }
     let f = r.go(PadControls { dpleft: true, ..bare() }, 1200);
     assert_eq!(f.mode.id,0);
     assert_eq!(f.preview.unwrap().id,6);
@@ -507,7 +523,7 @@ fn preview_cancel_and_commit_assistance() {
     r.go(PadControls { dpright: true, ..bare() }, 50);
     r.go(PadControls { dpup: true, ..bare() }, 50);
     r.go(PadControls { start: true, ..bare() }, 50);
-    assert_eq!(r.go(bare(),200).mode,Choice{id:1,assist:true});
+    assert_eq!(r.go(bare(), 200).mode, Choice { id: 1 });
 }
 
 #[test]
@@ -545,22 +561,28 @@ fn spring_release_follows_outgoing_speed_even_after_countersteering() {
         backswings.push((v, first, back));
     }
 
-    let mut r = Rig::new();
-    r.choose(2);
-    r.go(push, 500);
-    let stopped = r.go(PadControls { ly: 1., ..bare() }, 400);
-    assert!(stopped.command[0].abs() < 0.0001);
-    let start = r.pose[12];
-    let mut travel = 0.;
-    let mut last = start;
-    for _ in 0..4500 {
-        r.go(bare(), 1);
-        travel += (r.pose[12] - last).abs();
-        last = r.pose[12];
-    }
-    println!("countersteer outgoing={:.3} mm/s residual travel={:.3} mm",
-        stopped.command[0] * 1000., travel * 1000.);
-    assert!(travel < 0.001);
+    // At the velocity zero crossing there may still be acceleration. Compare
+    // against RB, which clears the spring but keeps the same jerk limits.
+    let residual = |brake| {
+        let mut r = Rig::new();
+        r.choose(2);
+        assert!(r.go(push, 500).command[0] > 0.030);
+        let reverse = PadControls { ly: 1., ..bare() };
+        let stopped = (0..800).map(|_| r.go(reverse, 1))
+            .find(|f| f.command[0].abs() < 0.0001).expect("countersteer did not stop");
+        let mut travel = 0.;
+        for i in 0..4500 {
+            let f = r.go(PadControls { rb: brake && i == 0, ..bare() }, 1);
+            travel += f.command[0].abs() * 0.001;
+        }
+        assert!(r.go(bare(), 1).ready);
+        println!("countersteer rb={brake} outgoing={:.3} mm/s residual travel={:.3} mm",
+            stopped.command[0] * 1000., travel * 1000.);
+        travel
+    };
+    let released = residual(false);
+    let braked = residual(true);
+    assert!(released < 0.0016 && (released - braked).abs() < 0.00005);
     for (v, first, _) in &backswings {
         assert!((first - v).abs() < 0.0001);
     }
@@ -571,10 +593,12 @@ fn spring_release_follows_outgoing_speed_even_after_countersteering() {
 #[test]
 fn spring_release_after_gradual_centering_has_small_travel() {
     let mut r = Rig::new();
-    r.choose(2);
+    let limit = r.choose(2).horizontal_limit_mm_s;
     r.go(PadControls { lx: 1., ..bare() }, 500);
-    for i in (1..=1500).rev() {
-        let lx = STICK_DEADZONE + (1. - STICK_DEADZONE) * i as f64 / 1500.;
+    // Reduce the requested speed by 20 mm/s each second.
+    let ramp_ms = (limit / 20. * 1000.).round() as usize;
+    for i in (1..=ramp_ms).rev() {
+        let lx = STICK_DEADZONE + (1. - STICK_DEADZONE) * i as f64 / ramp_ms as f64;
         r.go(PadControls { lx, ..bare() }, 1);
     }
     let origin = r.pose[13];
@@ -593,20 +617,15 @@ fn spring_release_after_gradual_centering_has_small_travel() {
 #[test]
 fn spring_release_has_visible_damped_travel_after_command_smoothing() {
     // Measure the integrated command, not the virtual spring's target.
-    fn trace(id: u8, assist: bool, push: f64, ms: usize) -> (Vec<f64>, usize) {
+    fn trace(id: u8, push: f64, ms: usize) -> (Vec<f64>, usize) {
         let mut r = Rig::new();
         r.choose(id);
-        if assist {
-            r.go(PadControls { dpup: true, ..bare() }, 20);
-            r.go(PadControls { start: true, ..bare() }, 20);
-            r.go(bare(), 200);
-        }
         let f = r.go(PadControls { ly: -push, ..bare() }, ms);
-        assert_eq!(f.mode, Choice { id, assist });
+        assert_eq!(f.mode, Choice { id });
         let origin = r.pose[12];
         let mut forward = true;
         let mut turns = Vec::new();
-        for t in 1..=5500 {
+        for t in 1..=8000 {
             let f = r.go(bare(), 1);
             let v = f.command[0];
             if v != 0. && (v > 0.) != forward {
@@ -614,26 +633,24 @@ fn spring_release_has_visible_damped_travel_after_command_smoothing() {
                 forward = !forward;
             }
             if f.ready {
-                println!("mode={id} assist={assist} push={push} hold={ms} ms turns_mm={turns:.2?} ready={t} ms");
+                println!("mode={id} push={push} hold={ms} ms turns_mm={turns:.2?} ready={t} ms");
                 return (turns, t);
             }
         }
         panic!("spring did not settle");
     }
 
-    let (standard, _) = trace(0, false, 1., 500);
-    let (challenge, ready) = trace(2, false, 1., 500);
-    let (assist, early) = trace(2, true, 1., 500);
-    let (partial, _) = trace(2, false, 0.6, 1000);
+    let (standard, _) = trace(0, 1., 500);
+    let (challenge, ready) = trace(2, 1., 1200);
+    let (partial, early) = trace(2, 0.6, 1000);
     assert!(standard.is_empty());
-    assert!(challenge.len() >= 4 && assist.len() >= 2 && partial.len() >= 2);
+    assert!(challenge.len() >= 4 && partial.len() >= 2);
     let back = challenge[0] - challenge[1];
     let rebound = challenge[2] - challenge[1];
     let second = challenge[2] - challenge[3];
-    assert!((9.0..12.0).contains(&back));
+    assert!((12.0..18.0).contains(&back));
     assert!(back > rebound && rebound > second && second > 4.);
-    assert!((4.0..back).contains(&(assist[0] - assist[1])));
-    assert!(partial[0] - partial[1] > 4.);
+    assert!((4.0..back).contains(&(partial[0] - partial[1])));
     assert!(ready > 4000 && early < ready);
 }
 
@@ -663,7 +680,7 @@ fn six_modes_settle_and_switch_without_residual_motion() {
         let mut r = Rig::new();
         assert_eq!(r.choose(id).mode.id,id);
         r.go(PadControls { lx: 1., ..bare() }, 500);
-        let f = r.go(bare(), 5500);
+        let f = r.go(bare(), 8000);
         assert!(f.ready && f.pos[1]< -0.001,"mode {id} ready {}",f.ready);
         let n = r.choose(1);
         assert_eq!(n.mode.id,(id+1)%7);
@@ -709,28 +726,23 @@ fn invalid_pose_or_interrupted_hand_stops_the_session() {
 
 #[test]
 fn fixed_amplitude_frequency_sweep() {
-    fn gain(omega: f64, assist: bool) -> f64 {
+    fn gain(omega: f64) -> f64 {
         let mut f = Feel::default();
+        let mode = Choice { id: 6 };
         let mut energy = [0.; 2];
         for i in 0..16000 {
             // 1 mm virtual position sine, differentiated into the velocity input.
             let v = 0.001 * omega * (omega * i as f64 * 0.001).cos();
-            let out =
-                f.tick(Choice { id: 6, assist },
-                    [v / MAX_LINEAR_SPEED_M_S, 0.], [0.; 2], 0.001);
+            let out = f.tick(mode, [v / mode.speed_limit(), 0.], [0.; 2], 0.001);
             if i >= 6000 { energy[0] += v * v; energy[1] += out[0] * out[0]; }
         }
         (energy[1] / energy[0]).sqrt()
     }
-    let sweep =
-        [2., 4., 6., 7.7, 8., 10., 12.,
-                    16.].map(|w| (gain(w, false), gain(w, true)));
-    let peak = sweep.iter().map(|g| g.0).fold(0., f64::max);
-    let damped = sweep.iter().map(|g| g.1).fold(0., f64::max);
-    println!("Sampled resonance peaks: {peak:.3}, {damped:.3}");
+    let sweep = [2., 4., 6., 7.7, 8., 10., 12., 16.].map(gain);
+    let peak = sweep.iter().copied().fold(0., f64::max);
+    println!("Sampled resonance peak: {peak:.3}");
     assert!((2.4..2.7).contains(&peak));
-    assert!((0.95..1.1).contains(&damped));
-    assert!(sweep[3].0 > sweep[1].0 && sweep[3].0 > sweep[6].0);
+    assert!(sweep[3] > sweep[1] && sweep[3] > sweep[6]);
 }
 
 

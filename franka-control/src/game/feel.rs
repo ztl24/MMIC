@@ -1,16 +1,21 @@
 //! Horizontal velocity generators. SI units; delay is measured in time, not frames.
-use super::super::MAX_LINEAR_SPEED_M_S as V;
+use super::super::MAX_LINEAR_SPEED_M_S;
 use serde::Serialize;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Serialize)]
 pub(super) struct Choice {
     pub id: u8,
-    pub assist: bool,
+}
+
+impl Choice {
+    pub fn speed_limit(self) -> f64 {
+        if self.id == 0 { MAX_LINEAR_SPEED_M_S } else { 0.060 }
+    }
 }
 
 pub(super) fn norm(v: [f64; 2]) -> f64 { v[0].hypot(v[1]) }
-fn limit(v: [f64; 2]) -> [f64; 2] {
-    let factor = (V / norm(v)).min(1.);
+fn limit(v: [f64; 2], speed: f64) -> [f64; 2] {
+    let factor = (speed / norm(v)).min(1.);
     v.map(|a| a * factor)
 }
 
@@ -93,9 +98,9 @@ impl Feel {
         out
     }
 
-    fn free_spring(&self, assist: bool) -> (f64, f64) {
+    fn free_spring(&self) -> (f64, f64) {
         const FADE_SPEED: f64 = 0.0052; // m/s at the equilibrium point
-        let (omega, damping) = if assist { (3.8, 0.23) } else { (3.3, 0.10) };
+        let (omega, damping) = (3.3, 0.10);
         // Twice the oscillator energy per unit mass. Include displacement so
         // damping does not spike at each turning point where velocity is zero.
         let energy = self.v[0].powi(2) + self.v[1].powi(2)
@@ -105,12 +110,12 @@ impl Feel {
     }
 
     pub fn tick(&mut self, mode: Choice, u: [f64; 2], command: [f64; 2], dt: f64) -> [f64; 2] {
-        let req = u.map(|v| v * V);
+        let speed = mode.speed_limit();
+        let req = u.map(|v| v * speed);
         let zero = u == [0.; 2];
         match mode.id {
             1 => {
-                let tau = if mode.assist && zero { 0.2 } else { 0.5 };
-                let gain = 1. - (-dt / tau).exp();
+                let gain = 1. - (-dt / 0.5).exp();
                 for (v, r) in self.v.iter_mut().zip(req) {
                     *v += gain * (r - *v);
                 }
@@ -122,20 +127,20 @@ impl Feel {
                 if mode.id == 2 && driven != self.spring_driven {
                     self.spring_driven = driven;
                     self.error = [0.; 2];
-                    self.v = limit(command);
+                    self.v = limit(command, speed);
                 }
                 // Virtual target integrates LS. Bounded target lead limits catch-up after saturation.
-                let (omega, zeta) = match (mode.id, mode.assist) {
-                    (2, assist) if zero => self.free_spring(assist),
-                    (6, true) => (8., 0.7),
-                    (_, true) => (8., 1.),
-                    (2, _) => (8., 0.3),
-                    (5, _) => (8., 2.),
+                let (omega, zeta) = match mode.id {
+                    2 if zero => self.free_spring(),
+                    2 => (8., 0.3),
+                    5 => (8., 2.),
                     _ => (8., 0.2),
                 };
+                // Heavy mode needs 2ζv/ω of lead to reach the full speed.
+                let lead = if mode.id == 5 { 2. * zeta * speed / omega } else { 0.020 };
                 for (i, r) in req.iter().enumerate() {
                     self.error[i] =
-                        (self.error[i] + (r - self.v[i]) * dt).clamp(-0.020, 0.020);
+                        (self.error[i] + (r - self.v[i]) * dt).clamp(-lead, lead);
                     self.v[i] +=
                         dt * (omega * omega * self.error[i] - 2. * zeta * omega * self.v[i]);
                 }
@@ -143,15 +148,14 @@ impl Feel {
             3 => {
                 self.drift = if zero { self.drift + dt } else { 0. };
                 for (v, a) in self.v.iter_mut().zip(u) {
-                    let drag = if mode.assist { 2.0 * *v } else { 0.0 };
-                    *v += dt * (0.012 * a - drag);
+                    *v += dt * 0.012 * a;
                 }
                 if self.drift >= 1.5 { self.v = [0.; 2]; }
             }
             4 => self.v = self.delayed(req, dt),
             _ => self.v = req,
         }
-        self.v = limit(self.v);
+        self.v = limit(self.v, speed);
         if zero && self.quiet() { self.clear(); }
         self.v
     }

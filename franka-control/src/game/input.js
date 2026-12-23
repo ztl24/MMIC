@@ -1,6 +1,6 @@
 "use strict";
 // Keyboard simulation only. The live service has no input endpoint.
-const letter=["KeyW","KeyS","KeyA","KeyD","KeyF","KeyK","KeyL","KeyX","KeyU","KeyO","ShiftLeft","Space","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Enter","Backspace","KeyR"];
+const letter=["KeyW","KeyS","KeyA","KeyD","KeyF","KeyK","KeyL","KeyX","KeyU","KeyO","ShiftLeft","Space","ArrowLeft","ArrowRight",null,null,"Enter","Backspace","KeyR"];
 let mask=0,sendChain=Promise.resolve();
 function pushKeys(){
  if(!isKey())return;
