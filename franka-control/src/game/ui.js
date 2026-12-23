@@ -3,11 +3,12 @@ const $=id=>document.getElementById(id);
 const txt=(id,value)=>{if($(id).textContent!==String(value))$(id).textContent=value};
 const html=(id,value)=>{if($(id)._last!==value){$(id).innerHTML=value;$(id)._last=value}};
 const modes=[
- ["标准","直接跟随","比例映射","v = K u","左摇杆直接给出目标速度，作为四种挑战模式的对照。","#008977","M1 23H23V5H79V23H99"],
- ["冰面","提前收杆","一阶惯性","T dv/dt + v = K u","回中后仍会滑行。时间常数 T = 0.5 s。","#3175ba","M1 23H11C18 1 40 4 52 4C58 22 76 23 99 23"],
- ["弹簧","随速回摆","变阻尼弹簧","x″ + 2ζΩx′ + Ω²x = 0","松杆时移动越快，回摆越大。想停得准，先慢慢收杆。","#9260bd","M1 24C11 24 13 -6 25 5S37 23 47 15 58 8 68 12 78 13 99 12"],
- ["太空","反推制动","双积分","dv/dt = K u","满推加速度 12 mm/s²。回中后最多漂移 1.5 s 再减速。","#d88029","M1 23H13L38 5H80L97 23"],
- ["延迟","预判动作","纯滞后","v(t) = K u(t − 0.3)","水平输入延迟 300 ms。提前收杆，留出减速距离。","#bb5478","M1 23H36V5H76V23H99"]
+ ["标准","直接跟随","比例映射","v = K u","左摇杆直接给出目标速度，作为五种挑战模式的对照。","#008977","M1 23H23V5H79V23H99"],
+ ["冰面","提前收杆","分段一阶惯性","T dv/dt + v = K u","推杆时 T = 0.5 s，松杆后 T = 1.1 s。提前收杆，留出滑行距离。","#3175ba","M1 23H11C18 1 40 4 52 4C58 22 76 23 99 23"],
+ ["弹簧","随速回摆","变阻尼弹簧","x″ + 2ζΩx′ + Ω²x = 0","松杆时移动越快，回摆越大，衰减较慢。想停得准，先慢慢收杆。","#9260bd","M1 24C11 24 13 -6 25 5S37 23 47 15 58 8 68 12 78 13 99 12"],
+ ["太空","反推减速","双积分","dv/dt = K u","满推加速度 12 mm/s²。松杆漂移 1.5 s 后减速，持续反推会取消计时。","#d88029","M1 23H13L38 5H80L97 23"],
+ ["延迟","信号断续","随机延迟与丢包","v = K u(t − τ) · 丢包时目标为零","水平输入随机延迟 120–300 ms，偶尔会丢失一段。松杆后仍可能有余动。","#bb5478","M1 23H30V5H49V23H67V5H87V23H99"],
+ ["泥沼","用力脱困","静摩擦与滑动摩擦","脱困后 v = K (r − 0.25) / 0.75","推到 60% 并保持，越用力越快脱困。脱困后轻推可走，收到 25% 或反推会重新陷住。","#99602b","M1 23H30V6H52L80 19V23H99"]
 ];
 const names={live:"实机 · Xbox",keyboard:"离线 · 键盘",pad:"离线 · Xbox"};
 let kind="",f,last=0,history=[],frozen=null,reference=null,engineering=false,wasClosed=false;
@@ -70,7 +71,6 @@ sse.addEventListener("setup",e=>{
  txt("how",kind==="pad"?"短按 View 取消预选，长按 2 秒复位模拟夹爪、模式、计分、计时和曲线。":
     isKey()?"本页接受键盘模拟输入，不会连接机械臂。请使用英文输入法。":"当前通过 Xbox 操作，页面只显示数据。");
  txt("source",(kind==="live"?"实测":"模拟")+" · 相对起点 mm · 无场地限位");
- txt("speedlabel",kind==="live"?"实测水平速度 · 位姿差分":"模拟水平速度");
  txt("deckhint",key("十字键 ← → 选关  ·  Menu 确认","← → 选关  ·  Enter 确认  ·  退格取消")+
      (kind==="pad"?"  ·  长按 View 2 秒复位":""));
 });
@@ -99,6 +99,12 @@ function status(){
  if(ok)wasClosed=false;
 }
 setInterval(status,400);
+function mudStatus(frame){
+ const depth=Math.min(100,Math.floor(Math.hypot(frame.pad.lx,frame.pad.ly)*100));
+ if(frame.mud_progress===1)return ["已脱困",key("保持在 25% 以上可持续移动。反推或回中后需要重新脱困。","按住 Shift 可慢行，松开方向键后需要重新脱困。")];
+ if(frame.mud_progress>0)return ["正在脱困 · "+Math.floor(frame.mud_progress*100)+"%","保持方向，进度满后开始移动。提前松开会取消。"];
+ return ["陷入泥沼 · "+depth+"%","左摇杆推到 60% 并保持，满推约 0.22 秒脱困。"];
+}
 function info(){
  const {phase,preview:pr,mode,ready,braking,hold,pad}=f;
  if(phase==="Stop")return [f.done?"会话结束":"正在停止",f.reason,[]];
@@ -110,6 +116,11 @@ function info(){
  if(phase==="Opening")return ["正在开爪","保持按住 "+key("Y","L")+" 直到完成，松开可中断。",[brake]];
  if(hold>0)return [pad.b?"准备合爪":"准备开爪","长按满半秒执行，提前松开取消。",[handRow,brake]];
  if(Math.abs(pad.ry)>.12)return [pad.ry<0?"手动上升":"手动下降","留意桌面和障碍，提前松杆减速。",[liftRow,fine,brake]];
+  if(mode.id===4&&f.simulated_loss)
+    return ["模拟丢包","水平输入已丢弃。若仍推杆，信号恢复后会重新延迟起动。按 "+key("RB","空格")+" 制动。",keys];
+  if(mode.id===4&&f.delay_ms)
+    return ["模拟延迟 "+f.delay_ms+" ms","松杆后仍有排队动作。按 "+key("RB","空格")+" 清空队列并减速。",keys];
+ if(mode.id===5&&f.requested.some(Boolean))return [...mudStatus(f),keys];
  if(mode.id===2&&!f.requested.some(Boolean)&&(f.target.some(Boolean)||f.command[0]||f.command[1]))
    return ["弹簧回摆","留出往返空间。按 "+key("RB","空格")+" 结束回摆并减速，停稳后再操作夹爪。",keys];
  return [ready?"手动操作":"手动移动",ready?"停稳后长按合爪或开爪。抓取后自行控制升降。":modes[mode.id][4],keys];
@@ -123,8 +134,10 @@ function render(){
  if(engineering){lab();return}
  txt("name",modes[id][0]+"模式");txt("modeid",num(id));txt("modeLevel",level(m));txt("phase",title);txt("hint",hint);
  txt("grip",f.phase==="Closing"?"合爪中":f.phase==="Opening"?"开爪中":f.grasp_unconfirmed?"抓取未确认":"免标定");
+ txt("speedlabel",(kind==="live"?"实测水平速度":"模拟水平速度")+" · 限速 "+f.horizontal_limit_mm_s);
  const sp=speed(f.measured);txt("spd",sp.toFixed(1));$("fill").style.width=Math.min(100,sp/f.horizontal_limit_mm_s*100)+"%";
- $("progress").style.setProperty("--pct",Math.min(100,f.hold*200)+"%");
+ const progress=id===5&&f.mud_progress>0?f.mud_progress:f.hold*2;
+ $("progress").style.setProperty("--pct",Math.min(100,progress*100)+"%");
  txt("px",mm(f.pos[0]));txt("py",mm(f.pos[1]));txt("pz",mm(f.pos[2]));txt("theta",(f.angle*180/Math.PI).toFixed(0)+"°");
  html("keylist",keys.map(([text,p,k])=>'<div class="row"><span>'+text+'</span><kbd>'+key(p,k)+'</kbd></div>').join(""));
  for(let i=0;i<modes.length;i++)$("m"+i).className="mode"+(i===id?" current":"")+(sel===i?" preview":"");
@@ -201,8 +214,10 @@ function drawField(id,F,arr,small){
 const colors=["#72879b","#a579cf","#00987e","#d37324","#3346b5"];
 function chart(arr,axis){
  const [c,w,h]=canvas("chart"),end=arr.at(-1).elapsed;
- const x=t=>46+(w-58)*(1+(t-end)/8),y=v=>18+(h-46)*(.5-v/140);
- for(let n=-60;n<=60;n+=20){
+ const max=arr.at(-1).horizontal_limit_mm_s;
+ const x=t=>46+(w-58)*(1+(t-end)/8),y=v=>18+(h-46)*(.5-v/(2.2*max));
+ for(let i=-2;i<=2;i++){
+   const n=i*max/2;
    line(c,46,y(n),w-12,y(n),n?"#dfe9ea":"#a8bfbe");
    label(c,n,38,y(n)+4,"#536f77","12px Consolas","right")
  }
@@ -227,6 +242,8 @@ function lab(){
  const mode=F.mode,M=modes[mode.id];
  txt("liveMode",num(mode.id)+"  "+M[0]+"  /  "+(frozen?"已冻结":names[kind]));
  txt("model",M[2]);txt("level",level(mode));txt("formula",M[3]);txt("math",M[4]);
+ if(mode.id===4)txt("math",F.simulated_loss?"模拟丢包 · 水平队列已清空":F.delay_ms?"本段模拟延迟 "+F.delay_ms+" ms":M[4]);
+ if(mode.id===5&&F.requested.some(Boolean)&&!F.braking&&!F.preview&&Math.abs(F.pad.ry)<=.12)txt("math",mudStatus(F).join(" · "));
  html("legend",["摇杆 × "+F.horizontal_limit_mm_s,"目标","整形指令",kind==="live"?"实测估算":"模拟速度",...(reference?["对照速度"]:[])].map((s,i)=>'<span><i style="background:'+colors[i]+'"></i>'+s+'</span>').join(""));
  html("data",dataRows([["摇杆输入",(F.requested[axis]*100).toFixed(0)+" %"],["目标速度",mm(F.target[axis])+" mm/s"],["整形指令",mm(F.command[axis])+" mm/s"],["位姿差分",mm(F.measured[axis])+" mm/s"],["队列位移",mm(F.queued[axis])+" mm"]]));
  txt("compare",reference?"对照取自 "+modes[reference.at(-1).mode.id][0]+" · "+level(reference.at(-1).mode)+"，按窗口末端对齐。":"单位 mm/s。灰线为归一化输入 × 各模式水平速度上限，用于比较时间响应。");
@@ -241,12 +258,12 @@ $("clear").onclick=()=>{reference=null;lab()};
 $("pause").onclick=()=>{frozen=frozen?null:history.slice();txt("pause",frozen?"继续显示":"冻结曲线");lab()};
 $("axis").onchange=()=>{lab();$("axis").blur()};
 $("csv").onclick=()=>{
- const rows=["t_s,mode,horizontal_limit_mm_s,phase,u_x,u_y,target_x_mm_s,target_y_mm_s,cmd_x_mm_s,cmd_y_mm_s,cmd_z_mm_s,meas_x_mm_s,meas_y_mm_s,meas_z_mm_s,x_mm,y_mm,z_mm,aim_s,reversals,brakes,carrying,open_cycles,lb,rb,a,b,y"];
+ const rows=["t_s,mode,horizontal_limit_mm_s,phase,u_x,u_y,target_x_mm_s,target_y_mm_s,cmd_x_mm_s,cmd_y_mm_s,cmd_z_mm_s,meas_x_mm_s,meas_y_mm_s,meas_z_mm_s,x_mm,y_mm,z_mm,aim_s,reversals,brakes,carrying,open_cycles,lb,rb,a,b,y,delay_ms,simulated_loss"];
  for(const a of frozen||history){
   const values=[...a.target,...a.command.slice(0,3),...a.measured,...a.pos].map(v=>(v*1000).toFixed(4));
   const buttons=[a.pad.lb,a.pad.rb,a.pad.a,a.pad.b,a.pad.y].map(Number);
   rows.push([a.elapsed,a.mode.id,a.horizontal_limit_mm_s,a.phase,...a.requested,...values,
-     a.stats.seconds.toFixed(3),a.stats.reversals,a.stats.brakes,Number(a.carrying),a.deliveries,...buttons].join(","));
+     a.stats.seconds.toFixed(3),a.stats.reversals,a.stats.brakes,Number(a.carrying),a.deliveries,...buttons,a.delay_ms,Number(a.simulated_loss)].join(","));
  }
  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([rows.join("\n")],{type:"text/csv"}));a.download="franka-"+kind+"-"+Date.now()+".csv";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };

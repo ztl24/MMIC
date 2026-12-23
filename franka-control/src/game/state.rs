@@ -1,5 +1,5 @@
 use super::{
-    feel::{Choice, Feel},
+    feel::{Choice, Feel, HORIZONTAL_LIMIT_M_S},
     *,
 };
 use serde::Serialize;
@@ -107,6 +107,9 @@ pub struct Frame {
     pub pos: [f64; 3],
     pub angle: f64,
     pub queued: [f64; 2],
+    pub delay_ms: u16,
+    pub simulated_loss: bool,
+    pub mud_progress: f64,
     pub requested: [f64; 2],
     pub target: [f64; 2],
     pub command: [f64; 6],
@@ -262,7 +265,8 @@ impl Game {
         let (x, y) = stick_radial(p.lx, p.ly);
         let lift = -stick_radial(0., p.ry).1;
         let gain = if p.lb { 0.3 } else { 1. };
-        let input = [-y * gain, -x * gain];
+        let stick = [-y, -x];
+        let input = stick.map(|s| s * gain);
         let idle =
             lift == 0. && input == [0.; 2] && p.lt < TRIGGER_RELEASE_THRESHOLD &&
                 p.rt < TRIGGER_RELEASE_THRESHOLD;
@@ -312,8 +316,8 @@ impl Game {
             } else {
                 self.stats.input(self.elapsed, input);
                 let outgoing = [self.v[0], self.v[1]];
-                let xy = self.feel.tick(self.mode, input, outgoing, dt);
-                let xy = turn_target(&self.v, &self.acc, xy, self.mode.speed_limit(), dt);
+                let xy = self.feel.tick(self.mode, stick, gain, outgoing, dt);
+                let xy = turn_target(&self.v, &self.acc, xy, HORIZONTAL_LIMIT_M_S, dt);
                 target[..2].copy_from_slice(&xy);
                 let lt = p.lt >= TRIGGER_RELEASE_THRESHOLD;
                 let rt = p.rt >= TRIGGER_RELEASE_THRESHOLD;
@@ -339,7 +343,7 @@ impl Game {
             stats: self.stats,
             phase: self.phase,
             mode: self.mode,
-            horizontal_limit_mm_s: self.mode.speed_limit() * 1000.,
+            horizontal_limit_mm_s: HORIZONTAL_LIMIT_M_S * 1000.,
             preview: self.preview,
             ready: self.still >= 0.1 && self.armed && idle && !p.lb,
             braking: !self.armed,
@@ -354,6 +358,9 @@ impl Game {
             pos: self.pos,
             angle: self.angle,
             queued: self.feel.preview,
+            delay_ms: self.feel.delay_ms,
+            simulated_loss: self.feel.dropping(),
+            mud_progress: self.feel.mud_progress,
             requested: input,
             target: [target[0], target[1]],
             command: self.v,
