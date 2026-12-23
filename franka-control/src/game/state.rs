@@ -1,0 +1,373 @@
+use super::{
+    feel::{Choice, Feel},
+    *,
+};
+use serde::Serialize;
+use Phase::*;
+
+const MIN_DT: f64 = 0.0005;
+
+/// Slew one game velocity component. Keep the original approach curve, but
+/// never overwrite the acceleration when the target crosses our trajectory.
+fn smooth_axis(v: f64, a: f64, target: f64, max_a: f64, dt: f64) -> (f64, f64) {
+    let jerk = max_a * JERK_FACTOR;
+    let error = target - v;
+    let needed = error / dt;
+    let desired = if needed.abs() <= jerk * MIN_DT {
+        // Even at the shortest next interval we can ramp this back to zero.
+        needed
+    } else {
+        let approach = (2.0 * max_a * error.abs()).sqrt().min(max_a);
+        // Reserve the velocity change needed to ramp acceleration down.
+        // Solve |error| = b * dt + b² / (2 * jerk) for b >= 0.
+        let braking = 2.0 * error.abs() / (dt + (dt * dt + 2.0 * error.abs() / jerk).sqrt());
+        error.signum() * approach.min(braking)
+    };
+    let next_a = desired.clamp(a - jerk * dt, a + jerk * dt);
+    // Land exactly only when the bounded acceleration actually permits it.
+    let next_v = if next_a == needed { target } else { v + next_a * dt };
+    (next_v, next_a)
+}
+
+#[derive(Default, Debug, PartialEq, Clone, Copy, Serialize)]
+pub enum Phase {
+    #[default]
+    Aim,
+    Closing,
+    Opening,
+    Stop,
+}
+
+// Count intentional corrections only. Spring rebound and other model motion
+// must not be mistaken for a change in stick direction.
+#[derive(Default, Clone, Copy, Serialize)]
+pub struct AimStats {
+    #[serde(skip)]
+    last_direction: [f64; 2],
+    #[serde(skip)]
+    start: Option<f64>,
+    seconds: f64,
+    pub reversals: u32,
+    pub brakes: u32,
+}
+
+impl AimStats {
+    fn input(&mut self, now: f64, v: [f64; 2]) {
+        if v == [0.; 2] { return; }
+        self.start.get_or_insert(now);
+        if v[0] * self.last_direction[0] + v[1] * self.last_direction[1] < 0. {
+            self.reversals += 1;
+        }
+        self.last_direction = v;
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct DemoReset {
+    pub generation: u32,
+    pub held_ms: u16,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct Frame {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub demo_reset: Option<DemoReset>,
+    pub done: bool,
+    pub stats: AimStats,
+    pub phase: Phase,
+    pub mode: Choice,
+    pub preview: Option<Choice>,
+    pub ready: bool,
+    pub braking: bool,
+    pub carrying: bool,
+    pub grasp_unconfirmed: bool,
+    pub base_mm: [f64; 3],
+    pub hold: f64,
+    pub deliveries: u32,
+    pub reason: &'static str,
+    pub pad: PadControls,
+    pub pos: [f64; 3],
+    pub angle: f64,
+    pub queued: [f64; 2],
+    pub requested: [f64; 2],
+    pub target: [f64; 2],
+    pub command: [f64; 6],
+    pub measured: [f64; 3],
+    pub elapsed: f64,
+}
+
+#[derive(Default)]
+pub struct Game {
+    stats: AimStats,
+    mode: Choice,
+    preview: Option<Choice>,
+    phase: Phase,
+    feel: Feel,
+    previous: PadControls,
+    pub reason: &'static str,
+    origin: Option<[f64; 3]>,
+    pos: [f64; 3],
+    last_pos: [f64; 3],
+    last_angle: f64,
+    angle: f64,
+    measuring: f64,
+    measured: [f64; 3],
+    speed_angle: f64,
+    v: [f64; 6],
+    acc: [f64; 6],
+    elapsed: f64,
+    since: f64,
+    still: f64,
+    armed: bool,
+    hold_start: Option<f64>,
+    seq: u32,
+    open_id: u32,
+    carrying: bool,
+    grasp_unconfirmed: bool,
+    deliveries: u32,
+}
+
+impl Game {
+    pub(super) fn hand_clear_for_restart(&self) -> bool {
+        self.origin.is_some() && self.phase == Aim && self.hold_start.is_none()
+            && !self.previous.b && !self.previous.y && !self.carrying && !self.grasp_unconfirmed
+    }
+
+    fn stopped(&self) -> bool {
+        self.v == [0.; 6] && self.acc == [0.; 6]
+    }
+
+    fn brake(&mut self) {
+        self.armed = false;
+        self.hold_start = None;
+        self.preview = None;
+        self.feel.clear();
+        self.still = 0.;
+    }
+
+    fn stop(&mut self, why: &'static str, g: &GripperShared) {
+        if self.phase == Stop { return; }
+        self.brake();
+        self.phase = Stop;
+        self.reason = why;
+        g.open_requested.store(false, Ordering::Release);
+        g.stop_requested.store(true, Ordering::Release);
+    }
+
+    fn observe(&mut self, pose: Option<[f64; 16]>, dt: f64) -> bool {
+        let Some(p) = pose.filter(|p| p.iter().all(|v| v.is_finite())) else {
+            return false;
+        };
+        let xyz = [p[12], p[13], p[14]];
+        self.angle = p[1].atan2(p[0]);
+        if self.origin.is_none() {
+            self.last_angle = self.angle;
+        }
+        let origin = *self.origin.get_or_insert(xyz);
+        self.pos = std::array::from_fn(|i| xyz[i] - origin[i]);
+        self.measuring += dt;
+        if self.measuring >= 0.04 {
+            self.measured =
+                std::array::from_fn(|i|
+                        (self.pos[i] - self.last_pos[i]) / self.measuring);
+            let d = self.angle - self.last_angle;
+            self.speed_angle = d.sin().atan2(d.cos()).abs() / self.measuring;
+            self.measuring = 0.;
+            self.last_pos = self.pos;
+            self.last_angle = self.angle;
+        }
+        let quiet =
+            self.feel.quiet() && self.stopped() &&
+                    self.measured.iter().all(|v| v.abs() < 0.001) &&
+                self.speed_angle < 0.015;
+        self.still = if quiet { self.still + dt } else { 0. };
+        true
+    }
+
+    fn selection(&mut self, p: PadControls, old: PadControls, neutral: bool)
+        -> bool {
+        let edge =
+            [p.dpleft && !old.dpleft, p.dpright && !old.dpright,
+                    p.dpup && !old.dpup, p.dpdown && !old.dpdown];
+        if self.preview.is_none() &&
+                (!neutral || self.still < 0.10 || !edge.contains(&true)) {
+            return false;
+        }
+        let mut choice = self.preview.unwrap_or(self.mode);
+        if p.back && !old.back || p.start && !old.start {
+            if self.preview.is_some() && !p.back && neutral {
+                if self.mode != choice { self.stats = AimStats::default(); }
+                self.mode = choice;
+            }
+            self.brake();
+        } else {
+            if edge[0] != edge[1] {
+                choice.id = (choice.id + if edge[0] { 6 } else { 1 }) % 7;
+            }
+            if edge[2] != edge[3] { choice.assist = edge[2]; }
+            if choice.id == 0 { choice.assist = false; }
+            self.preview = Some(choice);
+        }
+        true
+    }
+
+    // No allocation, I/O or hand protocol work in this path.
+    pub fn tick(&mut self, p: PadControls, fresh: bool,
+        pose: Option<[f64; 16]>, period: Duration, g: &GripperShared,
+        quit: bool) -> Frame {
+        let dt =
+            if period.is_zero() {
+                0.001
+            } else { period.as_secs_f64().clamp(MIN_DT, 0.010) };
+        self.elapsed += period.as_secs_f64();
+        let old = std::mem::replace(&mut self.previous, p);
+        if self.phase == Aim && let Some(start) = self.stats.start {
+            self.stats.seconds = self.elapsed - start;
+            if p.rb && !old.rb { self.stats.brakes += 1; }
+        }
+        let observed = self.observe(pose, dt);
+        let status = g.status.load(Ordering::Acquire);
+        if p.x || quit {
+            self.stop("停止并退出", g);
+        } else if !fresh {
+            self.stop("手柄断开或输入过期", g);
+        } else if !observed {
+            self.stop("末端位姿无效", g);
+        } else if status == GRIPPER_UNAVAILABLE {
+            self.stop("夹爪连接失败，请检查终端", g);
+        } else if status == GRIPPER_RUNTIME_ERROR {
+            self.stop("夹爪指令或通信异常，请检查终端", g);
+        } else if p.rb {
+            if matches!(self.phase, Closing | Opening) {
+                self.stop("操作已中断，请检查夹爪", g);
+            } else { self.brake(); }
+        }
+
+        let (x, y) = stick_radial(p.lx, p.ly);
+        let lift = -stick_radial(0., p.ry).1;
+        let gain = if p.lb { 0.3 } else { 1. };
+        let input = [-y * gain, -x * gain];
+        let idle =
+            lift == 0. && input == [0.; 2] && p.lt < TRIGGER_RELEASE_THRESHOLD &&
+                p.rt < TRIGGER_RELEASE_THRESHOLD;
+        let actions = p.a as u8 + p.b as u8 + p.y as u8;
+        let menu =
+            p.dpleft || p.dpright || p.dpup || p.dpdown || p.start || p.back;
+        let released = idle && actions == 0 && !menu && !p.lb && !p.rb;
+        let ready = self.still >= 0.10;
+        let base_mm = pose.filter(|_| observed).map_or([0.;3], |m| [m[12],m[13],m[14]].map(|v|v*1000.));
+        let mut target = [0.; 6];
+        if self.phase != Stop {
+            if !self.armed {
+                if released && ready && status == GRIPPER_READY {
+                    self.armed = true;
+                }
+            } else if matches!(self.phase, Closing | Opening) {
+                self.check_hand(g, p);
+            } else if p.a || (p.b && p.y) {
+                self.brake();
+            } else if self.selection(p, old, idle && actions == 0 && !p.lb) {
+                // Preselection never drives the arm.
+            } else if p.b || p.y {
+                if !ready || !idle || menu || p.lb || (p.b && old.y) || (p.y && old.b) {
+                    self.brake();
+                } else {
+                    let start = *self.hold_start.get_or_insert(self.elapsed);
+                    if self.elapsed - start >= LONG_PRESS.as_secs_f64() {
+                        self.hold_start = None;
+                        self.since = self.elapsed;
+                        self.feel.clear();
+                        if p.b {
+                            self.phase = Closing;
+                            self.seq = g.close_request.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                        } else {
+                            self.phase = Opening;
+                            self.open_id = g.open_completed.load(Ordering::Acquire);
+                            g.open_requested.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            } else if old.b || old.y {
+                self.brake();
+            } else if lift != 0. {
+                // Z has priority. Never replay a delayed XY command after lifting.
+                self.feel.clear();
+                target[2] = lift * gain * MAX_VERTICAL_SPEED_M_S;
+            } else {
+                self.stats.input(self.elapsed, input);
+                let outgoing = [self.v[0], self.v[1]];
+                target[..2].copy_from_slice(&self.feel.tick(self.mode, input, outgoing, dt));
+                let lt = p.lt >= TRIGGER_RELEASE_THRESHOLD;
+                let rt = p.rt >= TRIGGER_RELEASE_THRESHOLD;
+                if lt != rt && let Some(m) = pose {
+                    let omega = (p.rt - p.lt) * MAX_ANGULAR_SPEED_DEG_S.to_radians();
+                    for j in 0..3 {
+                        target[j + 3] = m[8 + j] * omega;
+                    }
+                }
+            }
+        }
+        for (i, t) in target.iter().enumerate() {
+            let a =
+                if i < 3 {
+                    MAX_LINEAR_ACCEL_M_S2
+                } else { MAX_ANGULAR_ACCEL_DEG_S2.to_radians() };
+            (self.v[i], self.acc[i]) = smooth_axis(self.v[i], self.acc[i], *t, a, dt);
+        }
+        let done = self.phase == Stop && self.stopped();
+        Frame {
+            demo_reset: None,
+            done,
+            stats: self.stats,
+            phase: self.phase,
+            mode: self.mode,
+            preview: self.preview,
+            ready: self.still >= 0.1 && self.armed && idle && !p.lb,
+            braking: !self.armed,
+            carrying: self.carrying,
+            grasp_unconfirmed: self.grasp_unconfirmed,
+            base_mm,
+            deliveries: self.deliveries,
+            reason: self.reason,
+            hold: self.hold_start.map_or(0.,
+                |s| self.elapsed - s),
+            pad: p,
+            pos: self.pos,
+            angle: self.angle,
+            queued: self.feel.preview,
+            requested: input,
+            target: [target[0], target[1]],
+            command: self.v,
+            measured: self.measured,
+            elapsed: self.elapsed,
+        }
+    }
+
+    fn check_hand(&mut self, g: &GripperShared, p: PadControls) {
+        let timeout = self.elapsed - self.since > CLOSING_TIMEOUT.as_secs_f64();
+        if self.phase == Closing {
+            if timeout {
+                return self.stop("合爪超时", g);
+            }
+            if g.close_completed.load(Ordering::Acquire) != self.seq { return; }
+            self.carrying = match g.close_result.load(Ordering::Relaxed) {
+                GRIPPER_RESULT_OK => true,
+                GRIPPER_RESULT_MISS => false,
+                _ => return self.stop("合爪指令异常，请检查终端", g),
+            };
+            self.grasp_unconfirmed = !self.carrying;
+        } else {
+            if g.open_completed.load(Ordering::Acquire) != self.open_id {
+                self.deliveries += 1;
+                self.carrying = false;
+                self.grasp_unconfirmed = false;
+            } else if p.y && !p.b && !p.a {
+                if timeout { self.stop("开爪超时", g); }
+                return;
+            }
+            g.open_requested.store(false, Ordering::Release);
+        }
+        self.phase = Aim;
+        self.brake();
+    }
+}

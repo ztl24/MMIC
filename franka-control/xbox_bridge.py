@@ -1,4 +1,4 @@
-"""Read an Xbox controller on Windows through pygame/SDL and print JSON lines.
+"""Read an Xbox controller via pygame/SDL on non-Windows hosts.
 
 This sidecar only reports raw controller state. All deadzone, mapping, limits
 and safety decisions are enforced in the Rust realtime worker.
@@ -27,8 +27,7 @@ def emit(payload):
 pygame.init()
 # The Rust jogger requests joystick input only. Close the unused audio stream
 # before reporting a connected pad, keeping the same SDL input setup.
-if "--no-mixer" in sys.argv[1:]:
-    pygame.mixer.quit()
+pygame.mixer.quit()
 joystick = None
 name = ""
 

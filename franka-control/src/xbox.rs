@@ -1,11 +1,11 @@
-//! Direct Xbox controller Cartesian jogging for a Franka Panda through FCI.
+//! Xbox input, Franka Hand worker and velocity shaping.
 //!
 //! Windows uses a dedicated XInput reader. The realtime callback only reads
-//! published values. The SDL sidecar is retained for the comparison probes.
+//! published values. Non-Windows builds use the SDL sidecar.
 
-#[cfg(any(not(windows), feature = "fci-timing"))]
+#[cfg(not(windows))]
 use std::io::{BufRead, BufReader};
-#[cfg(any(not(windows), feature = "fci-timing"))]
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -15,6 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use franka_rust::FrankaEmika;
 use robot_behavior::{Robot, RobotResult, behavior::*};
 use serde::Deserialize;
+
+#[path = "game/mod.rs"]
+pub(crate) mod game;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -52,8 +55,16 @@ struct PadSnapshot {
 }
 
 /// Copy-only subset read by the realtime control callback.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 struct PadControls {
+    lb: bool,
+    rb: bool,
+    dpup: bool,
+    dpdown: bool,
+    dpleft: bool,
+    dpright: bool,
+    start: bool,
+    back: bool,
     lx: f64,
     ly: f64,
     rx: f64,
@@ -112,7 +123,15 @@ impl XboxShared {
         if pad.x { buttons |= 2; }
         let actions = (if pad.a { 1_u32 } else { 0 })
             | (if pad.b { 2_u32 } else { 0 })
-            | (if pad.y { 4_u32 } else { 0 });
+            | (if pad.y { 4_u32 } else { 0 })
+            | ((pad.lb as u32) << 3)
+            | ((pad.rb as u32) << 4)
+            | ((pad.dpup as u32) << 5)
+            | ((pad.dpdown as u32) << 6)
+            | ((pad.dpleft as u32) << 7)
+            | ((pad.dpright as u32) << 8)
+            | ((pad.start as u32) << 9)
+            | ((pad.back as u32) << 10);
         self.axes_bits.store(axes, Ordering::Relaxed);
         self.button_bits.store(buttons, Ordering::Relaxed);
         self.action_bits.store(actions, Ordering::Relaxed);
@@ -158,6 +177,14 @@ impl XboxShared {
             a: actions & 1 != 0,
             b: actions & 2 != 0,
             y: actions & 4 != 0,
+            lb: actions & 8 != 0,
+            rb: actions & 16 != 0,
+            dpup: actions & 32 != 0,
+            dpdown: actions & 64 != 0,
+            dpleft: actions & 128 != 0,
+            dpright: actions & 256 != 0,
+            start: actions & 512 != 0,
+            back: actions & 1024 != 0,
             lt: ((buttons >> 2) & 0x7fff) as f64 / 32767.0,
             rt: ((buttons >> 17) & 0x7fff) as f64 / 32767.0,
         };
@@ -187,23 +214,12 @@ fn spawn_input(shared: Arc<XboxShared>) -> JoinHandle<()> {
     #[cfg(windows)]
     { xinput::spawn(shared) }
     #[cfg(not(windows))]
-    { spawn_bridge(shared, true) }
+    { spawn_bridge(shared) }
 }
 
-#[cfg(any(not(windows), feature = "fci-timing"))]
-fn spawn_bridge(shared: Arc<XboxShared>, no_audio: bool) -> JoinHandle<()> {
+#[cfg(not(windows))]
+fn spawn_bridge(shared: Arc<XboxShared>) -> JoinHandle<()> {
     thread::spawn(move || {
-        #[cfg(target_os = "windows")]
-        {
-            use std::ffi::c_void;
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                fn GetCurrentThread() -> *mut c_void;
-                fn SetThreadPriority(handle: *mut c_void, level: i32) -> i32;
-            }
-            // Keep the pipe reader below the realtime control thread.
-            unsafe { SetThreadPriority(GetCurrentThread(), -2); } // THREAD_PRIORITY_LOWEST
-        }
         let python = std::env::var("FRANKA_PYTHON").unwrap_or_else(|_| "python".to_string());
         let mut command = Command::new(&python);
         command
@@ -213,15 +229,6 @@ fn spawn_bridge(shared: Arc<XboxShared>, no_audio: bool) -> JoinHandle<()> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if no_audio {
-            command.arg("--no-mixer");
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
-            command.creation_flags(0x0800_0000 | 0x0000_4000);
-        }
         match command.spawn() {
             Ok(mut child) => {
                 if let Some(stdout) = child.stdout.take() {
@@ -294,8 +301,10 @@ const GRIPPER_RUNTIME_ERROR: u8 = 3;
 const GRIPPER_RESULT_BUSY: u8 = 0;
 const GRIPPER_RESULT_OK: u8 = 1;
 const GRIPPER_RESULT_ERROR: u8 = 2;
+const GRIPPER_RESULT_MISS: u8 = 3;
 
 struct GripperShared {
+    open_completed: AtomicU32,
     status: AtomicU8,
     open_requested: AtomicBool,
     close_request: AtomicU32,
@@ -307,6 +316,7 @@ struct GripperShared {
 impl Default for GripperShared {
     fn default() -> Self {
         Self {
+            open_completed: AtomicU32::new(0),
             status: AtomicU8::new(GRIPPER_INITIALIZING),
             open_requested: AtomicBool::new(false),
             close_request: AtomicU32::new(0),
@@ -319,6 +329,25 @@ impl Default for GripperShared {
 
 #[path = "hand.rs"]
 mod hand;
+
+impl GripperShared {
+    fn finish_close(&self, sequence: u32, response: std::io::Result<bool>) {
+        let result = match response {
+            Ok(true) => GRIPPER_RESULT_OK,
+            Ok(false) => {
+                eprintln!("Grasp #{sequence}: Unsuccessful (status 2), grip not confirmed.");
+                GRIPPER_RESULT_MISS
+            }
+            Err(error) => {
+                eprintln!("Gripper grasp failed: {error}");
+                self.status.store(GRIPPER_RUNTIME_ERROR, Ordering::Release);
+                GRIPPER_RESULT_ERROR
+            }
+        };
+        self.close_result.store(result, Ordering::Relaxed);
+        self.close_completed.store(sequence, Ordering::Release);
+    }
+}
 
 fn spawn_gripper(ip: String, shared: Arc<GripperShared>) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -341,10 +370,14 @@ fn spawn_gripper(ip: String, shared: Arc<GripperShared>) -> JoinHandle<()> {
             if shared.open_requested.load(Ordering::Acquire) {
                 if !opened {
                     opened = true;
-                    if let Err(error) = gripper.open_while_held(&shared) {
-                        eprintln!("Gripper opening failed: {error}");
-                        shared.status.store(GRIPPER_RUNTIME_ERROR, Ordering::Release);
-                        break;
+                    match gripper.open_while_held(&shared) {
+                        Ok(true) => { shared.open_completed.fetch_add(1, Ordering::Release); }
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!("Gripper opening failed: {error}");
+                            shared.status.store(GRIPPER_RUNTIME_ERROR, Ordering::Release);
+                            break;
+                        }
                     }
                 }
                 thread::sleep(Duration::from_millis(5));
@@ -354,27 +387,16 @@ fn spawn_gripper(ip: String, shared: Arc<GripperShared>) -> JoinHandle<()> {
             let sequence = shared.close_request.load(Ordering::Acquire);
             if sequence != handled_sequence {
                 handled_sequence = sequence;
-                let result = match gripper.grasp(&shared) {
-                    Ok(true) => GRIPPER_RESULT_OK,
-                    Ok(false) => GRIPPER_RESULT_ERROR,
-                    Err(error) => {
-                        eprintln!("Gripper grasp failed: {error}");
-                        GRIPPER_RESULT_ERROR
-                    }
-                };
-                shared.close_result.store(result, Ordering::Relaxed);
-                shared.close_completed.store(sequence, Ordering::Release);
-                if result == GRIPPER_RESULT_ERROR {
-                    shared.status.store(GRIPPER_RUNTIME_ERROR, Ordering::Release);
-                    break;
-                }
+                let response = gripper.grasp(&shared);
+                if shared.stop_requested.load(Ordering::Acquire) { break; }
+                shared.finish_close(sequence, response);
+                if shared.status.load(Ordering::Acquire) == GRIPPER_RUNTIME_ERROR { break; }
                 continue;
             }
             thread::sleep(Duration::from_millis(5));
         }
     })
 }
-
 fn enter_stop(
     reason: &'static str,
     stop_reason: &mut &'static str,
@@ -597,7 +619,7 @@ fn controller<'a>(
                                     phase = AutoPhase::Return;
                                     auto_since = Instant::now();
                                 }
-                                GRIPPER_RESULT_ERROR => {
+                                GRIPPER_RESULT_MISS | GRIPPER_RESULT_ERROR => {
                                     enter_stop("gripper close failed", &mut stop_reason, &mut phase, &mut finishing, gripper);
                                 }
                                 _ => {}
@@ -758,7 +780,7 @@ fn controller<'a>(
 }
 
 pub fn run(ip: &str) -> RobotResult<()> {
-    println!("scheduling: {}", crate::wasd::boost_scheduling_priority());
+    println!("scheduling: {}", crate::console::boost_scheduling_priority());
 
     let xbox = Arc::new(XboxShared::default());
     let _bridge = spawn_input(xbox.clone());
@@ -766,8 +788,8 @@ pub fn run(ip: &str) -> RobotResult<()> {
     let gripper = Arc::new(GripperShared::default());
     let gripper_thread = spawn_gripper(gripper_ip, gripper.clone());
     let quit = Arc::new(AtomicBool::new(false));
-    let raw_guard = crate::wasd::RawModeGuard::new()?;
-    let key_listener = crate::wasd::spawn_quit_listener(quit.clone());
+    let raw_guard = crate::console::RawModeGuard::new()?;
+    let key_listener = crate::console::spawn_quit_listener(quit.clone());
 
     println!("waiting for Xbox controller (Q/Esc/Ctrl+C to quit)...");
     let mut last_error = String::new();
@@ -862,66 +884,6 @@ pub fn run(ip: &str) -> RobotResult<()> {
             Err(error)
         }
     }
-}
-
-/// Limited live communication test. Never call the normal jog, gripper, setup
-/// or recovery paths here. The controller is sampled only for its timing load.
-#[cfg(feature = "fci-timing")]
-pub(crate) fn probe_zero(ip: &str, variant: &str) -> RobotResult<()> {
-    use franka_rust::types::robot_state::RobotMode;
-    use robot_behavior::RobotException;
-
-    let reject = |msg: &str| RobotException::CommandException(msg.to_owned());
-    let with_pad = variant != "baseline";
-    let pad = Arc::new(XboxShared::default());
-    if with_pad {
-        let _bridge = if variant == "xinput" {
-            spawn_input(pad.clone())
-        } else {
-            spawn_bridge(pad.clone(), variant == "xbox-noaudio")
-        };
-        let wait = Instant::now();
-        while !pad.poll_controls(PAD_STALE_MS).1 {
-            if wait.elapsed() > Duration::from_secs(4) {
-                return Err(reject("No live Xbox samples; no control started"));
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        println!("Input load only: {}", pad.controller_name());
-    }
-    let mut robot = FrankaEmika::new(ip);
-    let scheduling = crate::wasd::boost_scheduling_priority();
-    println!("Zero Cartesian velocity only, 6 s maximum command window. {scheduling}");
-    for _ in 0..20 {
-        let state = robot.read_state()?;
-        if state.robot_mode != RobotMode::Idle || state.current_errors.is_some()
-            || state.dq.iter().any(|v| !v.is_finite() || v.abs() > 0.01)
-        {
-            return Err(reject(&format!(
-                "Preflight rejected: mode={:?}, errors={:?}, dq={:?}; no recovery or control attempted",
-                state.robot_mode, state.current_errors, state.dq
-            )));
-        }
-    }
-    let mut trace = crate::timing::Trace::new(&robot);
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let mut stale = false;
-    let result = robot.control_with::<CartesianVelocityControl<7>, _>(|_, period| {
-        let entered = Instant::now();
-        let fresh = with_pad.then(|| pad.poll_controls(PAD_STALE_MS).1);
-        stale = fresh == Some(false);
-        let cmd = [0.0_f64; 6];
-        trace.record(entered, period, fresh, cmd);
-        (cmd, stale || entered >= deadline)
-    });
-    trace.report(&format!("zero-{variant}"), &result);
-    result?;
-    let after = robot.read_state()?;
-    println!("end mode={:?} last={:?}", after.robot_mode, after.last_motion_errors);
-    if stale || after.robot_mode != RobotMode::Idle {
-        return Err(reject("Probe stopped early or robot did not return to Idle"));
-    }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -1020,6 +982,26 @@ mod input_tests {
         assert!(tick(-1.0, now_ms()).velocity[0] > 0.);
         assert!(!tick(-1.0, now_ms() - PAD_STALE_MS - 1).armed);
         assert!(!tick(-1.0, now_ms()).armed);
+    }
+
+    #[test]
+    fn direct_xbox_keeps_advance_and_tap_to_grasp() {
+        let quit = AtomicBool::new(false);
+        let grip = GripperShared::default();
+        grip.status.store(GRIPPER_READY, Ordering::Release);
+        let mut step = controller(&quit, &grip);
+        let pose = [1.,0.,0.,0., 0.,-1.,0.,0., 0.,0.,-1.,0., 0.,0.,0.,1.];
+        let mut tick = |p| step(p, true, Some(pose), Duration::from_millis(1));
+        let idle = PadControls::default();
+        assert!(tick(idle).armed);
+        tick(PadControls { a: true, ..idle });
+        assert!(tick(idle).velocity[2] < 0.);
+        tick(PadControls { b: true, ..idle });
+        assert_eq!(grip.close_request.load(Ordering::Acquire), 0);
+        tick(idle);
+        assert_eq!(grip.close_request.load(Ordering::Acquire), 1);
+        grip.finish_close(1, Ok(false));
+        assert_eq!(tick(idle).reason, "gripper close failed");
     }
 
     #[test]

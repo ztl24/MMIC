@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>异星矿工 · Franka</title><link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head><body>
+<header><div class="wrap top">
+<div class="brand"><svg width="39" height="39" viewBox="0 0 42 42" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linejoin="round"><path d="M21 2 38 12v18L21 40 4 30V12Z" fill="#103b40"/><path stroke="#83efd2" d="M9 24v-8l12-7 12 7v8m-18 5 6 4 6-4M14 21l7-4 7 4-7 4z"/></svg><div>异星矿工<small>FRANKA / MMIC</small></div></div>
+<nav><button id="player" class="selected">游戏面板</button><button id="engine">工程监测</button></nav>
+<div class="end"><span id="link">连接中</span><button id="help">键位说明 <b>?</b></button></div>
+</div></header>
+<main class="wrap">
+<div id="banner" role="status">等待控制器数据</div>
+<div id="resetNotice" role="status" hidden></div>
+<div id="game">
+<div class="bar"><div class="modehead"><span class="number" id="modeid">00</span><h1 id="name">标准模式</h1><span id="assist" class="tag">对照</span></div>
+<div class="round"><span>本轮入箱</span><button id="minus" aria-label="减一分">−</button><strong id="score">0</strong><button id="plus" aria-label="加一分">+</button><i></i><strong id="clock">01:00</strong><button id="start" class="primary">开始计时</button><button id="reset">重置</button></div></div>
+<div class="grid">
+<section class="radar">
+<div class="mapbar"><span><i class="pulse"></i>俯视定位 <small>XY</small></span><span id="source">相对启动位置 · mm</span></div>
+<div class="map"><canvas id="field" aria-label="夹爪位置和运动轨迹"></canvas></div>
+<div class="readouts"><div>前后 X <b id="px">—</b></div><div>左右 Y <b id="py">—</b></div><div>相对高度 Z <b id="pz">—</b></div><div>偏转角 <b id="theta">—</b></div></div>
+</section>
+<aside class="panel action">
+<div class="subrow"><span class="over">当前任务</span><span id="grip" class="tag">免标定</span></div>
+<h2 id="phase">正在同步</h2>
+<p id="hint" aria-live="polite"></p>
+<div id="progress"></div>
+<div class="velocity"><div class="subrow"><span id="speedlabel">水平速度</span><div><b id="spd">0.0</b> mm/s</div></div><div class="meter"><div id="fill"></div></div></div>
+<div id="keylist"></div>
+</aside></div>
+<div class="deckhead"><h3>操作手感</h3><span id="deckhint">十字键预选 · Menu 确认</span></div>
+<div id="modes"></div>
+<div class="foot"><span id="desc"></span><span id="attempts"></span></div><p id="baseReadout" style="margin:8px 0 18px"></p>
+</div>
+<div id="engineering" hidden>
+<div class="bar"><div class="modehead"><h1>动态响应</h1><span id="liveMode" class="tag"></span></div>
+<div class="tools"><select id="axis" aria-label="速度轴"><option value="0">X 前后</option><option value="1">Y 左右</option></select>
+<button id="capture">保留对照</button><button id="clear">清除对照</button><button id="pause">冻结曲线</button><button id="csv" class="primary">导出 CSV</button></div></div>
+<div class="plots">
+<section class="panel scope">
+<div class="subrow"><h3>摇杆与速度响应</h3><span class="dim">最近 8 秒</span></div>
+<div id="legend"></div><canvas id="chart" aria-label="输入及各环节速度曲线"></canvas>
+<p id="compare"></p>
+</section>
+<aside class="panel detail"><div class="subrow"><h3 id="model"></h3><span id="level" class="tag"></span></div><div id="formula"></div><p id="math"></p><div id="data"></div></aside>
+</div>
+<div class="panel lower"><div><h3>末端轨迹</h3><p id="origin">启动位置为原点，向上为 +X，向左为 +Y。</p><p id="baseLab"></p><p id="labhint"></p><p id="stats"></p></div><canvas id="path" aria-label="末端平面轨迹"></canvas><div id="labstate"></div></div>
+</div>
+</main>
+<dialog id="manual"><div class="subrow"><h2>操作键位</h2><button id="close">关闭</button></div>
+<p id="how"></p><div id="mapping"></div><p id="tips">手动升降优先，松杆减速。停稳后长按半秒合爪，开爪请一直按住至完成。没有自动回升、桌面或场地限位。部分手感松杆后仍有余动。X 停止退出，不能替代实体急停。</p></dialog>
+<script src="/input.js"></script><script src="/ui.js"></script></body></html>

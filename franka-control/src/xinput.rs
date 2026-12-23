@@ -48,6 +48,14 @@ fn controls(g: Gamepad) -> PadSnapshot {
         b: g.buttons & 0x2000 != 0,
         x: g.buttons & 0x4000 != 0,
         y: g.buttons & 0x8000 != 0,
+        dpup: g.buttons & 1 != 0,
+        dpdown: g.buttons & 2 != 0,
+        dpleft: g.buttons & 4 != 0,
+        dpright: g.buttons & 8 != 0,
+        start: g.buttons & 0x10 != 0,
+        back: g.buttons & 0x20 != 0,
+        lb: g.buttons & 0x100 != 0,
+        rb: g.buttons & 0x200 != 0,
         ..PadSnapshot::default()
     }
 }
@@ -90,6 +98,17 @@ pub(super) fn spawn(shared: Arc<XboxShared>) -> JoinHandle<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn maps_game_buttons_independently() {
+        for (i, bit) in [1, 2, 4, 8, 0x10, 0x20, 0x100, 0x200].into_iter().enumerate() {
+            let p = controls(Gamepad { buttons: bit, ..Default::default() });
+            let mapped = [p.dpup, p.dpdown, p.dpleft, p.dpright, p.start, p.back, p.lb, p.rb];
+            assert!(mapped[i]);
+            assert_eq!(mapped.iter().filter(|b| **b).count(), 1);
+            assert!(!(p.a || p.b || p.x || p.y));
+        }
+    }
+
     #[test]
     fn layout_axes_triggers_and_buttons() {
         assert_eq!(std::mem::size_of::<State>(), 16);

@@ -55,16 +55,17 @@ impl Hand {
         self.command(Command::Grasp, data, || shared.stop_requested.load(Ordering::Acquire))
     }
 
-    pub(super) fn open_while_held(&mut self, shared: &GripperShared) -> io::Result<()> {
+    pub(super) fn open_while_held(&mut self, shared: &GripperShared) -> io::Result<bool> {
         let data = MoveData { width: GRIPPER_OPEN_WIDTH_M, speed: GRIPPER_OPEN_SPEED_M_S };
         let released = || {
             !shared.open_requested.load(Ordering::Acquire)
                 || shared.stop_requested.load(Ordering::Acquire)
         };
-        if !self.command(Command::Move, data, released)? && !released() {
+        let completed = self.command(Command::Move, data, released)?;
+        if !completed && !released() {
             return Err(io::Error::other("hand did not open"));
         }
-        Ok(())
+        Ok(completed)
     }
 
     fn send(&mut self, cmd: Command, data: impl Serialize) -> io::Result<u32> {
@@ -126,7 +127,17 @@ impl Hand {
                 }
                 stopped = true;
             } else if response_id == id && response_cmd == cmd as u16 {
-                result = Some(matches!(status, Status::Success));
+                // A completed Grasp may fail its width check without a Hand fault.
+                // Aborted is expected only for a Stop we sent ourselves.
+                result = Some(match status {
+                    Status::Success => true,
+                    Status::Unsuccessful if cmd == Command::Grasp || stop_id.is_some() => false,
+                    Status::Aborted if stop_id.is_some() => false,
+                    other => return Err(io::Error::other(format!(
+                        "hand {cmd:?} #{id}: {other:?} (status {})",
+                        u16::from_le_bytes([frame[HEADER], frame[HEADER + 1]])
+                    ))),
+                });
             } else {
                 return Err(io::Error::other("unexpected hand response"));
             }
@@ -137,6 +148,42 @@ impl Hand {
             }
             filled = 0;
             size = HEADER;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn grasp_reply_distinguishes_unsuccessful_from_faults() {
+        // Simulate Franka Hand replies on loopback, including a retry over
+        // the same socket after the fingers closed without a confirmed grasp.
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let tcp = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let (mut peer, _) = server.accept().unwrap();
+        let mut hand = Hand {
+            tcp, _udp: UdpSocket::bind(("127.0.0.1", 0)).unwrap(), next_id: 0,
+        };
+        let grip = GripperShared::default();
+        let mut reply = |cmd: Command, id: u32, status: u16| {
+            let bytes = bincode::serialize(&(cmd, id, 12_u32, status)).unwrap();
+            peer.write_all(&bytes).unwrap();
+        };
+        reply(Command::Grasp, 1, 2);
+        assert!(!hand.grasp(&grip).unwrap());
+        grip.open_requested.store(true, Ordering::Release);
+        reply(Command::Move, 2, 0);
+        assert!(hand.open_while_held(&grip).unwrap());
+        grip.open_requested.store(false, Ordering::Release);
+        reply(Command::Grasp, 3, 0);
+        assert!(hand.grasp(&grip).unwrap());
+        for (id, status) in [(4, 1), (5, 3), (6, 99)] {
+            reply(Command::Grasp, id, status);
+            assert!(hand.grasp(&grip).is_err());
         }
     }
 }

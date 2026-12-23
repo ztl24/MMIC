@@ -138,7 +138,7 @@
 先退出其他控制程序，只连接一个手柄。在 `franka-control` 目录下打开 PowerShell，运行下方的**离线测试**。它不需要机械臂 IP，不连接机械臂或夹爪。
 
 ```powershell
-.\target\diagnostic\release\franka-control.exe pad-test
+.\target\release\franka-control.exe pad-test
 ```
 
 1. 松开摇杆、扳机和按键，等待 `fresh=true`、`armed=true`。前者表示近期收到了输入，后者表示通过了回中检查。
@@ -156,6 +156,6 @@
 ### 本次使用的文件
 
 - **常规版** `target\release\franka-control.exe` 和 **诊断版** `target\diagnostic\release\franka-control.exe` 均已切换到 XInput。诊断版会额外保存控制日志。
-- **旧对照版** `target\noaudio\release\franka-control.exe` 仍使用 pygame，排查新版输入时不要混用。
+- **旧对照版** 当时使用 pygame 比较混音器的影响，现已移除。
 - **本机数据** 五组通信对照在 `target\diagnostic\comparison.csv`，新旧离线读数在同目录的 `standalone.log`、`xinput-standalone.log`。这些是本机生成的文件，本文已列出关键数据。
 - **代码和操作说明** 见 [Windows 手柄读取](src/xinput.rs)、[手柄控制计算](src/xbox.rs)、[通信计时](src/timing.rs) 和 [项目使用说明](README.md)。
