@@ -184,7 +184,7 @@ impl Startup {
 }
 
 pub(super) fn prepare(
-    robot: &mut FrankaEmika, ui: &Monitor, xbox: &XboxShared, quit: &AtomicBool,
+    robot: &mut FrankaEmika, ui: &Monitor, xbox: &mut PadReader, quit: &AtomicBool,
     after_stop: bool,
 ) -> RobotResult<Outcome> {
     let mut startup = Startup::default();

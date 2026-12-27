@@ -1,5 +1,6 @@
 use super::{
     feel::{Choice, Feel, HORIZONTAL_LIMIT_M_S},
+    home::{HomeStage, TOLERANCE_M},
     state::{Phase, Frame},
     *,
 };
@@ -108,7 +109,7 @@ fn quit_disconnect_and_x_take_priority_over_view_reset() {
 
 #[test]
 fn button_round_trip() {
-    let shared = XboxShared::default();
+    let mut reader = PadReader::default();
     for bit in 3..=10 {
         let mut p = PadSnapshot { connected: true, ..Default::default() };
         match bit {
@@ -121,8 +122,8 @@ fn button_round_trip() {
             9 => p.start = true,
             _ => p.back = true,
         }
-        shared.publish(p, now_ms());
-        let (q, ok) = shared.poll_controls(PAD_STALE_MS);
+        reader.shared.publish(p, reader.shared.stamp_ms());
+        let (q, ok) = reader.poll_controls(PAD_STALE_MS);
         assert!(ok);
         let btn =
             [q.lb, q.rb, q.dpup, q.dpdown, q.dpleft, q.dpright, q.start,
@@ -474,11 +475,18 @@ fn manual_hand_never_moves_the_arm_or_repeats_on_hold() {
     assert_eq!(r.grip.close_request.load(Ordering::Acquire), 1);
     assert_eq!(r.go(bare(), 1000).pos, [0.; 3]);
     assert_eq!(r.go(open, 600).phase, Phase::Opening);
-    assert!(r.grip.open_requested.load(Ordering::Acquire));
+    assert_eq!(r.grip.open_requested.load(Ordering::Acquire), 1);
     r.go(bare(), 250);
-    assert!(!r.grip.open_requested.load(Ordering::Acquire));
+    assert_eq!(r.grip.open_requested.load(Ordering::Acquire), 0);
     assert_eq!(r.go(open, 600).phase, Phase::Opening);
+    assert_eq!(r.grip.open_requested.load(Ordering::Acquire), 2);
+    // The interrupted move's late acknowledgement cannot complete the new one.
     r.grip.open_completed.store(1, Ordering::Release);
+    let pending = r.go(open, 100);
+    assert_eq!(pending.phase, Phase::Opening);
+    assert_eq!(pending.deliveries, 0);
+    assert!(pending.carrying && !pending.ready);
+    r.grip.open_completed.store(2, Ordering::Release);
     let f = r.go(bare(), 500);
     assert_eq!(f.deliveries, 1);
     assert_eq!(f.pos, [0.; 3]);
@@ -537,7 +545,7 @@ fn manual_requires_neutral_and_rejects_conflicts_and_stale_input() {
     r.go(down, 600);
     r.go(PadControls { b: true, ..bare() }, 1200);
     assert_eq!(r.grip.close_request.load(Ordering::Acquire), 0);
-    assert!(!r.grip.open_requested.load(Ordering::Acquire));
+    assert_eq!(r.grip.open_requested.load(Ordering::Acquire), 0);
     r.go(bare(), 200);
     r.go(down, 500);
     r.go(PadControls { rb:true, ..down }, 10);
@@ -927,7 +935,7 @@ fn invalid_pose_or_interrupted_hand_stops_the_session() {
         assert_eq!(r.go(open, 600).phase, Phase::Opening);
         assert!(r.go(PadControls { rb: abort, ..open }, 5100).done);
         assert!(r.grip.stop_requested.load(Ordering::Acquire));
-        assert!(!r.grip.open_requested.load(Ordering::Acquire));
+        assert_eq!(r.grip.open_requested.load(Ordering::Acquire), 0);
     }
 }
 
@@ -944,4 +952,207 @@ fn aim_metrics_only_measure_accepted_stick_inputs() {
     assert_eq!((f.stats.reversals, f.stats.brakes), (1, 1));
     let vertical = r.go(PadControls { lx: 1., ry: 1., ..bare() }, 500);
     assert_eq!((vertical.stats.reversals, vertical.stats.brakes), (1, 1));
+}
+
+#[test]
+fn return_uses_the_higher_plane_in_every_mode_and_preserves_hand_and_yaw() {
+    let home = PadControls { a: true, ..bare() };
+    for mode in 0..Choice::COUNT {
+        for z in [-0.065, 0., 0.065] {
+            let mut r = Rig::new();
+            r.choose(mode);
+            // Start from a nonzero base position and a nonzero yaw.
+            r.pose[0] = 0.8;
+            r.pose[1] = 0.6;
+            r.pose[4] = 0.6;
+            r.pose[5] = -0.8;
+            r.pose[12] += 0.135;
+            r.pose[13] -= 0.181;
+            r.pose[14] += z;
+            r.go(bare(), 250);
+            r.go(PadControls { b: true, ..bare() }, 510);
+            r.grip.finish_close(1, Ok(true));
+            let start = r.go(bare(), 200);
+            assert!(start.carrying && start.ready);
+            let held = r.go(home, 500);
+            assert_eq!(held.phase, Phase::Aim);
+            assert!(!held.ready && held.hold > 0.49);
+            let first = r.go(home, 1);
+            assert_eq!(first.phase, Phase::Homing);
+            let mut legs = Vec::new();
+            let mut last = first;
+            for _ in 0..18000 {
+                // Controller must complete even if A is released immediately.
+                let f = r.go(bare(), 1);
+                assert_eq!(f.mode.id, mode);
+                assert!(f.carrying && f.deliveries == 0);
+                assert_eq!(f.angle, start.angle);
+                assert_eq!(&f.command[3..], &[0.; 3]);
+                assert_eq!(f.queued, [0.; 2]);
+                assert!(!f.simulated_loss && f.mud_progress == 0.);
+                last = f;
+                if f.phase != Phase::Homing { break; }
+                assert!(!f.ready);
+                if legs.last() != Some(&f.home_stage) { legs.push(f.home_stage); }
+                let xy = f.command[0].hypot(f.command[1]);
+                assert!(xy <= HORIZONTAL_LIMIT_M_S + 1e-9);
+                assert!(f.command[2].abs() <= MAX_VERTICAL_SPEED_M_S + 1e-9);
+                if xy > 0. {
+                    assert_eq!(f.command[2], 0.);
+                    assert!((f.pos[2] - z.max(0.)).abs() < TOLERANCE_M);
+                } else if f.command[2] < 0. {
+                    assert!(f.pos[0].hypot(f.pos[1]) < TOLERANCE_M);
+                }
+            }
+            let mut expected = vec![HomeStage::Horizontal];
+            if z < 0. { expected.insert(0, HomeStage::Raising); }
+            if z > 0. { expected.push(HomeStage::Lowering); }
+            assert_eq!(legs, expected);
+            assert_eq!(last.home_stage, HomeStage::Arrived);
+            assert_eq!(last.phase, Phase::Aim);
+            assert_eq!(last.command, [0.; 6]);
+            let error = last.pos[0].hypot(last.pos[1]).hypot(last.pos[2]);
+            assert!(error <= TOLERANCE_M);
+            println!("mode={mode:02} z={:+.0} mm legs={legs:?} duration={:.3} s error={:.3} mm",
+                z * 1000., last.elapsed - first.elapsed, error * 1000.);
+            assert!(r.go(bare(), 200).ready);
+            assert_eq!(r.grip.close_request.load(Ordering::Relaxed), 1);
+            assert_eq!(r.grip.open_requested.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[test]
+fn return_uses_pose_feedback_even_when_motion_lags_and_periods_vary() {
+    let mut r = Rig::new();
+    r.pose[12] += 0.115;
+    r.pose[13] -= 0.045;
+    r.pose[14] -= 0.025;
+    assert!(r.go(bare(), 250).ready);
+    let home = PadControls { a: true, ..bare() };
+    let mut last = r.go(home, 501);
+    // Hold the measured position well past the time required to finish a
+    // nominal lift. A command integral would have started translating by now.
+    for _ in 0..5000 {
+        last = r.game.tick(bare(), true, Some(r.pose), T, &r.grip, false);
+        assert_eq!(last.home_stage, HomeStage::Raising);
+        assert_eq!(&last.command[..2], &[0.; 2]);
+    }
+    assert!(last.command[2] > 0.);
+    let mut translated = false;
+    for i in 0..5000 {
+        let period = Duration::from_micros([500, 1000, 5000, 10000][i % 4]);
+        for j in 0..3 {
+            r.pose[12 + j] += last.command[j] * period.as_secs_f64();
+        }
+        last = r.game.tick(bare(), true, Some(r.pose), period, &r.grip, false);
+        if last.home_stage == HomeStage::Horizontal {
+            translated = true;
+            assert!(last.pos[2].abs() < TOLERANCE_M);
+            assert_eq!(last.command[2], 0.);
+        }
+        if last.phase != Phase::Homing { break; }
+    }
+    assert!(translated);
+    assert_eq!(last.home_stage, HomeStage::Arrived);
+    assert_eq!(last.command, [0.; 6]);
+    assert!(last.pos[0].hypot(last.pos[1]).hypot(last.pos[2]) <= TOLERANCE_M);
+    assert_eq!(r.go(bare(), 1000).pos, last.pos);
+}
+
+#[test]
+fn homing_ignores_manual_inputs_and_cancels_without_replay_or_stats() {
+    let mut r = Rig::new();
+    r.choose(4);
+    r.go(PadControls { ly: -1., ..bare() }, 1400);
+    assert!(r.go(bare(), 2500).ready);
+    let home = PadControls { a: true, ..bare() };
+    let start = r.go(home, 501);
+    assert_eq!(start.phase, Phase::Homing);
+    let other = PadControls { ly: 1., b: true, rt: 1., dpleft: true, ..bare() };
+    let f = r.go(other, 550);
+    assert_eq!(f.phase, Phase::Homing);
+    assert_eq!(f.stats.seconds, start.stats.seconds);
+    assert_eq!((f.stats.reversals, f.stats.brakes), (0, 0));
+    assert_eq!(f.command[5], 0.);
+    assert!(f.preview.is_none());
+    assert_eq!(r.grip.close_request.load(Ordering::Relaxed), 0);
+    let cancel = r.go(PadControls { rb: true, ..home }, 1);
+    assert_eq!(cancel.home_stage, HomeStage::Cancelled);
+    assert_eq!(cancel.stats.brakes, 0);
+    let held = r.go(home, 2500);
+    assert_eq!(held.phase, Phase::Aim);
+    assert!(!held.ready && held.pos[0] > TOLERANCE_M);
+    assert_eq!(held.command, [0.; 6]);
+    assert_eq!(r.go(bare(), 1000).pos, held.pos);
+    assert_eq!(r.go(home, 501).phase, Phase::Homing);
+    let stop = r.go(PadControls { x: true, ..bare() }, 1);
+    assert_eq!(stop.phase, Phase::Stop);
+    assert!(r.go(bare(), 1000).done);
+}
+
+#[test]
+fn home_actions_require_independent_holds_and_only_trigger_once() {
+    let home = PadControls { a: true, ..bare() };
+    let mut r = Rig::new();
+    r.go(home, 400);
+    r.go(PadControls { b: true, ..bare() }, 600);
+    assert_eq!(r.grip.close_request.load(Ordering::Relaxed), 0);
+    assert!(r.go(bare(), 200).ready);
+    let same = r.go(home, 501);
+    assert_eq!(same.home_stage, HomeStage::Arrived);
+    assert_eq!(same.command, [0.; 6]);
+    let held = r.go(home, 2000);
+    assert!(!held.ready && held.home_stage == HomeStage::Idle);
+    assert!(r.go(bare(), 250).ready);
+    let preview = r.go(PadControls { dpleft: true, ..bare() }, 20);
+    assert!(preview.preview.is_some() && !preview.ready);
+    assert_eq!(r.go(home, 900).phase, Phase::Aim);
+    r.go(PadControls { back: true, ..bare() }, 1);
+    r.go(bare(), 200);
+    let closing = r.go(PadControls { b: true, ..bare() }, 510);
+    assert!(closing.phase == Phase::Closing && !closing.ready);
+}
+
+#[test]
+fn interrupted_return_does_not_survive_new_session() {
+    let mut r = Rig::new();
+    r.pose[14] -= 0.045;
+    r.go(bare(), 250);
+    let home = PadControls { a: true, ..bare() };
+    assert_eq!(r.go(home, 750).home_stage, HomeStage::Raising);
+    assert_eq!(r.game.tick(bare(), false, Some(r.pose), T, &r.grip, false).phase, Phase::Stop);
+    assert!(r.grip.stop_requested.load(Ordering::Acquire));
+    r.game = Game::default();
+    r.grip = GripperShared::default();
+    r.grip.status.store(GRIPPER_READY, Ordering::Release);
+    let held = r.go(home, 900);
+    assert!(!held.ready && held.home_stage == HomeStage::Idle);
+    assert_eq!(held.command, [0.; 6]);
+    let restarted = r.go(bare(), 300);
+    assert!(restarted.ready && restarted.pos == [0.; 3]);
+    assert_eq!(restarted.command, [0.; 6]);
+    assert_eq!(r.go(home, 501).home_stage, HomeStage::Arrived);
+}
+
+#[test]
+fn vertical_only_return_and_missing_pose_do_not_trigger_hand_actions() {
+    let home = PadControls { a: true, ..bare() };
+    for z in [0.04, -0.04] {
+        let mut r = Rig::new();
+        r.pose[14] += z;
+        r.go(bare(), 250);
+        let active = r.go(home, 900);
+        assert_eq!(active.home_stage, if z > 0. { HomeStage::Lowering } else { HomeStage::Raising });
+        assert_eq!(active.command[..2], [0.; 2]);
+        assert!(active.command[2] * z < 0.);
+        let abort = r.game.tick(home, true, None, T, &r.grip, false);
+        assert_eq!(abort.phase, Phase::Stop);
+        assert_eq!(abort.home_stage, HomeStage::Idle);
+        let stopped = r.go(home, 1000);
+        assert!(stopped.done && stopped.command == [0.; 6]);
+        assert_eq!(stopped.reason, abort.reason);
+        assert_eq!(r.grip.close_request.load(Ordering::Acquire), 0);
+        assert_eq!(r.grip.open_sequence.load(Ordering::Acquire), 0);
+    }
 }

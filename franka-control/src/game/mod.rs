@@ -5,6 +5,7 @@ use state::Game;
 use web::Monitor;
 
 mod feel;
+mod home;
 mod startup;
 mod state;
 mod web;
@@ -18,12 +19,15 @@ pub(crate) fn run(ip: Option<&str>, keyboard: bool) -> RobotResult<()> {
         (None, true) => "keyboard",
         (Some(_), true) => return Err(invalid("keyboard is offline only")),
     };
-    let ui = Monitor::serve(kind).map_err(|e| invalid(e.to_string()))?;
-    let xbox = Arc::new(XboxShared::default());
+    let server = Monitor::serve(kind).map_err(|e| invalid(format!("无法在 127.0.0.1:7317 启动游戏面板: {e}")))?;
+    run_game(ip, keyboard, &server.ui)
+}
+
+fn run_game(ip: Option<&str>, keyboard: bool, ui: &Monitor) -> RobotResult<()> {
     let quit = Arc::new(AtomicBool::new(false));
     let _console = (!keyboard).then(console::RawModeGuard::new).transpose()?;
-    let _listener = (!keyboard).then(|| console::spawn_quit_listener(quit.clone()));
-    let _reader = (!keyboard).then(|| spawn_input(xbox.clone()));
+    let _listener = (!keyboard).then(|| console::spawn_quit_listener(quit.clone())).transpose()?;
+    let mut xbox = if keyboard { PadReader::default() } else { PadReader::start()? };
     if !keyboard {
         println!("Waiting for one Xbox pad. Release all inputs. Q / Esc to quit.");
         loop {
@@ -34,16 +38,15 @@ pub(crate) fn run(ip: Option<&str>, keyboard: bool) -> RobotResult<()> {
             thread::sleep(Duration::from_millis(20));
         }
     }
-    let result = match ip {
-        Some(ip) => live(ip, &ui, &xbox, &quit),
-        None => simulate(&ui, &xbox, &quit, keyboard),
+    let outcome = match ip {
+        Some(ip) => live(ip, ui, &mut xbox, &quit),
+        None => simulate(ui, &mut xbox, &quit, keyboard),
     };
-    quit.store(true, Ordering::Release);
-    ui.finish();
-    result
+    if let Some(e) = xbox.bridge_error() { eprintln!("Xbox: {e}"); }
+    outcome
 }
 
-fn live(ip: &str, ui: &Monitor, xbox: &XboxShared, quit: &AtomicBool) -> RobotResult<()> {
+fn live(ip: &str, ui: &Monitor, xbox: &mut PadReader, quit: &AtomicBool) -> RobotResult<()> {
     println!("LIVE | No table/field limits. Horizontal modes may coast. RB brakes, X exits.");
     println!("Check open gripper, downward pose and workspace. {}", console::boost_scheduling_priority());
     let mut robot = FrankaEmika::new(ip);
@@ -125,30 +128,33 @@ impl MotionTrace {
     }
 }
 
-fn session(robot: &mut FrankaEmika, ip: &str, ui: &Monitor, xbox: &XboxShared,
+fn session(robot: &mut FrankaEmika, ip: &str, ui: &Monitor, xbox: &mut PadReader,
            quit: &AtomicBool) -> (RobotResult<()>, bool) {
     // Never carry velocity, drift, pending commands or a hand worker across stops.
     let mut game = Game::default();
-    let grip = Arc::new(GripperShared::default());
-    let hand_ip = std::env::var("FRANKA_GRIPPER_IP").unwrap_or_else(|_| ip.to_owned());
-    let worker = spawn_gripper(hand_ip, grip.clone());
+    let mut worker = match GripperWorker::start(ip) {
+        Ok(worker) => worker,
+        Err(error) => return (Err(error), false),
+    };
+    let grip = &worker.shared;
     let mut report_at = 0.;
+    let mut final_frame = None;
     let mut trace = MotionTrace::default();
     let result = robot.control_with::<CartesianVelocityControl<7>, _>(|obs, period| {
         let (p, fresh) = xbox.poll_controls(PAD_STALE_MS);
         let pose = obs.flange.meas.pose.as_ref().map(|p| p.homo());
-        let f = game.tick(p, fresh, pose, period, &grip, quit.load(Ordering::Relaxed));
+        let f = game.tick(p, fresh, pose, period, grip, quit.load(Ordering::Relaxed));
         trace.record(&f, obs.flange.meas.wrench, period);
-        if f.elapsed >= report_at || f.done {
+        if f.done {
+            final_frame = Some(f);
+        } else if f.elapsed >= report_at {
             ui.publish(f);
             report_at = f.elapsed + 0.01;
         }
         (f.command, f.done)
     });
-    grip.open_requested.store(false, Ordering::Release);
-    grip.stop_requested.store(true, Ordering::Release);
-    let joined = grip.status.load(Ordering::Acquire) == GRIPPER_READY && worker.join().is_ok()
-        && grip.status.load(Ordering::Acquire) == GRIPPER_READY;
+    if let Some(f) = final_frame { ui.publish_final(f); }
+    let joined = worker.shutdown();
     if let Err(e) = &result {
         eprintln!("控制会话已停止。{e:?}");
         trace.report();
@@ -207,7 +213,7 @@ struct DemoRound {
     angle: f64,
     close_time: f64,
     open_time: f64,
-    open_done: bool,
+    open_id: u32,
 }
 
 impl DemoRound {
@@ -223,7 +229,7 @@ impl DemoRound {
             angle: 0.,
             close_time: 0.,
             open_time: 0.,
-            open_done: false,
+            open_id: 0,
         }
     }
 
@@ -254,15 +260,16 @@ impl DemoRound {
                 grip.close_completed.store(seq, Ordering::Release);
             }
         }
-        if grip.open_requested.load(Ordering::Acquire) {
-            self.open_time += dt;
-            if self.open_time >= 0.55 && !self.open_done {
-                self.open_done = true;
-                grip.open_completed.fetch_add(1, Ordering::Release);
-            }
-        } else {
+        let open_id = grip.open_requested.load(Ordering::Acquire);
+        if self.open_id != open_id {
             self.open_time = 0.;
-            self.open_done = false;
+            self.open_id = open_id;
+        }
+        if open_id != 0 && grip.open_completed.load(Ordering::Acquire) != open_id {
+            self.open_time += dt;
+            if self.open_time >= 0.55 {
+                grip.open_completed.store(open_id, Ordering::Release);
+            }
         }
         for i in 0..3 { self.pose[12 + i] += frame.command[i] * dt; }
         self.angle += frame.command[5] * dt;
@@ -274,7 +281,7 @@ impl DemoRound {
     }
 }
 
-fn simulate(ui: &Monitor, xbox: &XboxShared,
+fn simulate(ui: &Monitor, xbox: &mut PadReader,
             quit: &AtomicBool, keyboard: bool) -> RobotResult<()> {
     let mut round = DemoRound::new();
     let mut view = (!keyboard).then(ViewHold::default);
@@ -286,11 +293,12 @@ fn simulate(ui: &Monitor, xbox: &XboxShared,
             xbox.poll_controls(PAD_STALE_MS)
         };
         let f = round.tick(p, fresh, quit.load(Ordering::Acquire), view.as_mut(), Instant::now());
-        ui.publish(f);
         if f.done {
+            ui.publish_final(f);
             println!("Demo ended: {}", f.reason);
             return Ok(());
         }
+        ui.publish(f);
         next += DemoRound::DT;
         let now = Instant::now();
         if next > now {

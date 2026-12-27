@@ -1,6 +1,6 @@
 //! Windows controller polling, independent of SDL, window focus and audio.
 use super::{PadSnapshot, XboxShared};
-use std::{sync::Arc, thread::{self, JoinHandle}, time::Duration};
+use std::{sync::{Arc, atomic::Ordering}, thread::{self, JoinHandle}, time::Duration};
 
 #[derive(Default)]
 #[repr(C)]
@@ -21,7 +21,10 @@ struct State {
     pad: Gamepad,
 }
 
-#[link(name = "xinput1_4")]
+// The bundled Windows GNU linker does not ship an XInput import library.
+// Generate the import directly from this declaration for the same system DLL.
+#[cfg_attr(target_env = "gnu", link(name = "xinput1_4", kind = "raw-dylib"))]
+#[cfg_attr(not(target_env = "gnu"), link(name = "xinput1_4"))]
 unsafe extern "system" {
     fn XInputGetState(index: u32, state: *mut State) -> u32;
 }
@@ -60,10 +63,10 @@ fn controls(g: Gamepad) -> PadSnapshot {
     }
 }
 
-pub(super) fn spawn(shared: Arc<XboxShared>) -> JoinHandle<()> {
-    thread::spawn(move || {
+pub(super) fn spawn(shared: Arc<XboxShared>) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new().name("xinput".into()).spawn(move || {
         let slot = loop {
-            if Arc::strong_count(&shared) == 1 { return; }
+            if shared.stopping.load(Ordering::Acquire) { return; }
             let mut found = (0..4).filter(|&i| read(i).is_some());
             match (found.next(), found.next()) {
                 (Some(i), None) => break i,
@@ -75,7 +78,7 @@ pub(super) fn spawn(shared: Arc<XboxShared>) -> JoinHandle<()> {
             thread::sleep(Duration::from_millis(200));
         };
         let mut first = true;
-        while Arc::strong_count(&shared) > 1 {
+        while !shared.stopping.load(Ordering::Acquire) {
             let Some(gamepad) = read(slot) else {
                 // Never fall through to another controller during a session.
                 shared.mark_bridge_failure("XInput disconnected. Exit and restart after reconnecting.".into());
@@ -88,7 +91,7 @@ pub(super) fn spawn(shared: Arc<XboxShared>) -> JoinHandle<()> {
                 first = false;
             } else {
                 // Successful reads of a held/centered pad also refresh the timestamp.
-                shared.publish(pad, super::now_ms());
+                shared.publish(pad, shared.stamp_ms());
             }
             thread::sleep(Duration::from_millis(5));
         }

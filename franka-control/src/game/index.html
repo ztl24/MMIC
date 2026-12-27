@@ -19,6 +19,7 @@
 <section class="radar">
 <div class="mapbar"><span><i class="pulse"></i>俯视定位 <small>XY</small></span><span id="source">相对启动位置 · mm</span></div>
 <div class="map"><canvas id="field" aria-label="夹爪位置和运动轨迹"></canvas></div>
+<div class="homebar"><span class="homelabel">原点</span><span>水平距离 <b id="homeXY">—</b></span><span>高度差 <b id="homeZ">—</b></span><span id="homeKey">长按 A 回原点</span></div>
 <div class="readouts"><div>前后 X <b id="px">—</b></div><div>左右 Y <b id="py">—</b></div><div>相对高度 Z <b id="pz">—</b></div><div>偏转角 <b id="theta">—</b></div></div>
 </section>
 <aside class="panel action">
@@ -49,5 +50,5 @@
 </div>
 </main>
 <dialog id="manual"><div class="subrow"><h2>操作键位</h2><button id="close">关闭</button></div>
-<p id="how"></p><div id="mapping"></div><p id="tips">手动升降优先，松杆减速。停稳后长按半秒合爪，开爪请一直按住至完成。没有自动回升、桌面或场地限位。部分手感松杆后仍有余动。X 停止退出，不能替代实体急停。</p></dialog>
+<p id="how"></p><div id="mapping"></div><p id="tips">手动升降优先，松杆减速。停稳后长按半秒合爪，开爪请一直按住至完成。回原点时，低于原点先上升，高于原点最后下降。朝向和夹爪开合保持不变。回程中可制动取消。没有桌面或场地限位。部分手感松杆后仍有余动。X 停止退出，不能替代实体急停。</p></dialog>
 <script src="/input.js"></script><script src="/ui.js"></script></body></html>

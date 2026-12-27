@@ -34,6 +34,11 @@ h1,h2,h3,p{margin:0}h1{font-size:25px;letter-spacing:.5px}h2{font-size:24px;marg
 .map{position:relative;flex:1;min-height:310px}.map canvas{position:absolute;inset:0;width:100%;height:100%}
 .readouts{background:#112e3d;border-top:1px solid #284450;padding:14px 24px;color:#93b7bf;font-size:12px;flex-wrap:wrap}
 .readouts b{color:white;margin-left:6px;font:600 15px Consolas,monospace}
+.homebar{display:flex;align-items:center;flex-wrap:wrap;gap:5px 18px;padding:9px 22px 13px;color:#a0c4c9;font-size:12px}
+.homebar b{color:#e2f5f5;font:600 13px Consolas,monospace;margin-left:4px}
+.homelabel{color:#f3c675}.homelabel:before{content:"";display:inline-block;width:7px;height:7px;border:2px solid currentColor;transform:rotate(45deg);margin-right:8px}
+#homeKey{margin-left:auto;color:#b2fae4}
+@media(max-width:470px){.homebar{gap:5px 10px;padding:9px 12px}#homeKey{margin-left:0;flex-basis:100%}}
 .action,.detail,.scope,.lower{padding:22px 24px}
 .action{min-height:clamp(432px,51vh,535px);display:flex;flex-direction:column}
 .over,.dim,.velocity,.foot,.deckhead span,p{color:var(--soft);font-size:13px}
@@ -43,6 +48,11 @@ h1,h2,h3,p{margin:0}h1{font-size:25px;letter-spacing:.5px}h2{font-size:24px;marg
 .meter{background:#e8efef;height:6px;margin-top:7px;border-radius:10px;overflow:hidden}#fill{background:#13a58a;height:100%;width:0}
 .row{padding:8px 0;border-top:1px solid #e8eeee;font-size:13px}.row strong{font:600 14px Consolas,monospace}
 #keylist{margin-top:auto}#keylist .row:last-child{padding-bottom:0}
+@media(min-width:791px){
+ .action{min-height:clamp(476px,51vh,535px)}
+ #keylist .row{padding:5px 0}
+ .velocity{margin:8px 0 10px}
+}
 kbd{display:inline-block;background:#f4f7f7;border:1px solid var(--line);border-bottom:2px solid #cbdada;min-width:26px;padding:2px 6px;border-radius:6px;text-align:center;font:600 12px/16px Consolas,"Microsoft YaHei",monospace}
 .deckhead{margin:21px 0 12px}#modes{display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
 .mode{position:relative;background:white;padding:12px 14px 10px;border:1px solid var(--line);border-radius:12px;color:var(--ink);text-align:left;min-width:0}

@@ -1,6 +1,7 @@
 //! Horizontal velocity generators. SI units; delay is measured in time, not frames.
 use super::super::STICK_DEADZONE;
 use serde::Serialize;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Resultant XY command limit for all manual game modes, including standard.
 pub(super) const HORIZONTAL_LIMIT_M_S: f64 = 0.100;
@@ -66,7 +67,9 @@ impl Default for Feel {
             mud_progress: 0.,
             mud_direction: [0.; 2],
             // Seed once before entering the control loop. Tests use a repeatable stream.
-            rng: if cfg!(test) { 42 } else { super::super::now_ms() },
+            rng: if cfg!(test) { 42 } else {
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+            },
             delay_ms: 0,
             good_left: 0.,
             loss_left: 0.,

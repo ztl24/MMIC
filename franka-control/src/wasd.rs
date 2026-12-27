@@ -84,7 +84,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
     let input_thread = console::spawn_listener(quit.clone(), move |event| {
         mask = update_keys(mask, event);
         published.store(mask, Ordering::Relaxed);
-    });
+    })?;
 
     let mut velocity = [0.0_f64; 6];
     let mut max_speed_seen = 0.0_f64;
@@ -107,7 +107,7 @@ pub fn run(ip: &str) -> RobotResult<()> {
     });
 
     quit.store(true, Ordering::Relaxed);
-    let _ = input_thread.join();
+    drop(input_thread);
     drop(raw_guard);
 
     #[cfg(feature = "fci-timing")]

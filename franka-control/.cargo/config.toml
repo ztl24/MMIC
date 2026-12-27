@@ -1,0 +1,3 @@
+# Use Rust's bundled MinGW runtime consistently when MSYS2 UCRT is on PATH.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

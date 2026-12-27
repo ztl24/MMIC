@@ -1,5 +1,6 @@
 use super::{
     feel::{Choice, Feel, HORIZONTAL_LIMIT_M_S},
+    home::HomeStage,
     *,
 };
 use serde::Serialize;
@@ -50,9 +51,17 @@ fn smooth_axis(v: f64, a: f64, target: f64, max_a: f64, dt: f64) -> (f64, f64) {
 pub enum Phase {
     #[default]
     Aim,
+    Homing,
     Closing,
     Opening,
     Stop,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Home,
+    Close,
+    Open,
 }
 
 // Count intentional corrections only. Spring rebound and other model motion
@@ -62,16 +71,16 @@ pub struct AimStats {
     #[serde(skip)]
     last_direction: [f64; 2],
     #[serde(skip)]
-    start: Option<f64>,
-    seconds: f64,
+    started: bool,
+    pub seconds: f64,
     pub reversals: u32,
     pub brakes: u32,
 }
 
 impl AimStats {
-    fn input(&mut self, now: f64, v: [f64; 2]) {
+    fn input(&mut self, v: [f64; 2]) {
         if v == [0.; 2] { return; }
-        self.start.get_or_insert(now);
+        self.started = true;
         if v[0] * self.last_direction[0] + v[1] * self.last_direction[1] < 0. {
             self.reversals += 1;
         }
@@ -92,8 +101,10 @@ pub struct Frame {
     pub done: bool,
     pub stats: AimStats,
     pub phase: Phase,
+    pub home_stage: HomeStage,
     pub mode: Choice,
     pub horizontal_limit_mm_s: f64,
+    pub vertical_limit_mm_s: f64,
     pub preview: Option<Choice>,
     pub ready: bool,
     pub braking: bool,
@@ -123,6 +134,7 @@ pub struct Game {
     mode: Choice,
     preview: Option<Choice>,
     phase: Phase,
+    home_stage: HomeStage,
     feel: Feel,
     previous: PadControls,
     pub reason: &'static str,
@@ -140,7 +152,7 @@ pub struct Game {
     since: f64,
     still: f64,
     armed: bool,
-    hold_start: Option<f64>,
+    hold: Option<(Action, Duration)>,
     seq: u32,
     open_id: u32,
     carrying: bool,
@@ -150,7 +162,7 @@ pub struct Game {
 
 impl Game {
     pub(super) fn hand_clear_for_restart(&self) -> bool {
-        self.origin.is_some() && self.phase == Aim && self.hold_start.is_none()
+        self.origin.is_some() && self.phase == Aim && self.hold.is_none()
             && !self.previous.b && !self.previous.y && !self.carrying && !self.grasp_unconfirmed
     }
 
@@ -160,7 +172,7 @@ impl Game {
 
     fn brake(&mut self) {
         self.armed = false;
-        self.hold_start = None;
+        self.hold = None;
         self.preview = None;
         self.feel.clear();
         self.still = 0.;
@@ -170,9 +182,9 @@ impl Game {
         if self.phase == Stop { return; }
         self.brake();
         self.phase = Stop;
+        self.home_stage = HomeStage::Idle;
         self.reason = why;
-        g.open_requested.store(false, Ordering::Release);
-        g.stop_requested.store(true, Ordering::Release);
+        g.stop();
     }
 
     fn observe(&mut self, pose: Option<[f64; 16]>, dt: f64) -> bool {
@@ -230,6 +242,50 @@ impl Game {
         true
     }
 
+    fn hold_action(&mut self, action: Action, period: Duration, g: &GripperShared) {
+        let held = match self.hold {
+            None => Duration::ZERO,
+            Some((previous, elapsed)) if previous == action => elapsed.saturating_add(period),
+            Some(_) => return self.brake(),
+        };
+        if held < LONG_PRESS {
+            self.hold = Some((action, held));
+            return;
+        }
+        self.hold = None;
+        self.since = self.elapsed;
+        self.feel.clear();
+        match action {
+            Action::Home => {
+                self.phase = Homing;
+                self.stats.last_direction = [0.; 2];
+                self.select_home_leg();
+            }
+            Action::Close => {
+                self.phase = Closing;
+                self.seq = g.request_close();
+            }
+            Action::Open => {
+                self.phase = Opening;
+                self.open_id = g.request_open();
+            }
+        }
+    }
+
+    fn select_home_leg(&mut self) {
+        self.home_stage = HomeStage::at_rest(self.pos);
+        if self.home_stage == HomeStage::Arrived {
+            self.end_home(HomeStage::Arrived);
+        }
+    }
+
+    fn end_home(&mut self, result: HomeStage) {
+        self.home_stage = result;
+        self.phase = Aim;
+        self.since = self.elapsed;
+        self.brake();
+    }
+
     // No allocation, I/O or hand protocol work in this path.
     pub fn tick(&mut self, p: PadControls, fresh: bool,
         pose: Option<[f64; 16]>, period: Duration, g: &GripperShared,
@@ -240,8 +296,8 @@ impl Game {
             } else { period.as_secs_f64().clamp(MIN_DT, 0.010) };
         self.elapsed += period.as_secs_f64();
         let old = std::mem::replace(&mut self.previous, p);
-        if self.phase == Aim && let Some(start) = self.stats.start {
-            self.stats.seconds = self.elapsed - start;
+        if self.phase == Aim && self.stats.started {
+            self.stats.seconds += period.as_secs_f64();
             if p.rb && !old.rb { self.stats.brakes += 1; }
         }
         let observed = self.observe(pose, dt);
@@ -257,9 +313,11 @@ impl Game {
         } else if status == GRIPPER_RUNTIME_ERROR {
             self.stop("夹爪指令或通信异常，请检查终端", g);
         } else if p.rb {
-            if matches!(self.phase, Closing | Opening) {
-                self.stop("操作已中断，请检查夹爪", g);
-            } else { self.brake(); }
+            match self.phase {
+                Homing => self.end_home(HomeStage::Cancelled),
+                Closing | Opening => self.stop("操作已中断，请检查夹爪", g),
+                _ => self.brake(),
+            }
         }
 
         let (x, y) = stick_radial(p.lx, p.ly);
@@ -275,6 +333,9 @@ impl Game {
             p.dpleft || p.dpright || p.dpup || p.dpdown || p.start || p.back;
         let released = idle && actions == 0 && !menu && !p.lb && !p.rb;
         let ready = self.still >= 0.10;
+        if self.phase == Aim && (self.elapsed - self.since > 1.5 || (self.armed && !released)) {
+            self.home_stage = HomeStage::Idle;
+        }
         let base_mm = pose.filter(|_| observed).map_or([0.;3], |m| [m[12],m[13],m[14]].map(|v|v*1000.));
         let mut target = [0.; 6];
         if self.phase != Stop {
@@ -284,40 +345,28 @@ impl Game {
                 }
             } else if matches!(self.phase, Closing | Opening) {
                 self.check_hand(g, p);
-            } else if p.a || (p.b && p.y) {
+            } else if self.phase == Homing {
+                if ready { self.select_home_leg(); }
+                target[..3].copy_from_slice(&self.home_stage.target(self.pos));
+            } else if actions > 1 || (self.hold.is_some() && actions == 0) {
                 self.brake();
             } else if self.selection(p, old, idle && actions == 0 && !p.lb) {
                 // Preselection never drives the arm.
-            } else if p.b || p.y {
-                if !ready || !idle || menu || p.lb || (p.b && old.y) || (p.y && old.b) {
+            } else if actions == 1 {
+                if !ready || !idle || menu || p.lb {
                     self.brake();
                 } else {
-                    let start = *self.hold_start.get_or_insert(self.elapsed);
-                    if self.elapsed - start >= LONG_PRESS.as_secs_f64() {
-                        self.hold_start = None;
-                        self.since = self.elapsed;
-                        self.feel.clear();
-                        if p.b {
-                            self.phase = Closing;
-                            self.seq = g.close_request.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                        } else {
-                            self.phase = Opening;
-                            self.open_id = g.open_completed.load(Ordering::Acquire);
-                            g.open_requested.store(true, Ordering::Release);
-                        }
-                    }
+                    let action = if p.a { Action::Home } else if p.b { Action::Close } else { Action::Open };
+                    self.hold_action(action, period, g);
                 }
-            } else if old.b || old.y {
-                self.brake();
             } else if lift != 0. {
                 // Z has priority. Never replay a delayed XY command after lifting.
                 self.feel.clear();
                 target[2] = lift * gain * MAX_VERTICAL_SPEED_M_S;
             } else {
-                self.stats.input(self.elapsed, input);
+                self.stats.input(input);
                 let outgoing = [self.v[0], self.v[1]];
                 let xy = self.feel.tick(self.mode, stick, gain, outgoing, dt);
-                let xy = turn_target(&self.v, &self.acc, xy, HORIZONTAL_LIMIT_M_S, dt);
                 target[..2].copy_from_slice(&xy);
                 let lt = p.lt >= TRIGGER_RELEASE_THRESHOLD;
                 let rt = p.rt >= TRIGGER_RELEASE_THRESHOLD;
@@ -328,6 +377,10 @@ impl Game {
                     }
                 }
             }
+        }
+        if target[0] != 0. || target[1] != 0. {
+            let xy = turn_target(&self.v, &self.acc, [target[0], target[1]], HORIZONTAL_LIMIT_M_S, dt);
+            target[..2].copy_from_slice(&xy);
         }
         for (i, t) in target.iter().enumerate() {
             let a =
@@ -342,18 +395,20 @@ impl Game {
             done,
             stats: self.stats,
             phase: self.phase,
+            home_stage: self.home_stage,
             mode: self.mode,
             horizontal_limit_mm_s: HORIZONTAL_LIMIT_M_S * 1000.,
+            vertical_limit_mm_s: MAX_VERTICAL_SPEED_M_S * 1000.,
             preview: self.preview,
-            ready: self.still >= 0.1 && self.armed && idle && !p.lb,
+            ready: self.phase == Aim && self.preview.is_none() && self.hold.is_none()
+                && ready && self.armed && released,
             braking: !self.armed,
             carrying: self.carrying,
             grasp_unconfirmed: self.grasp_unconfirmed,
             base_mm,
             deliveries: self.deliveries,
             reason: self.reason,
-            hold: self.hold_start.map_or(0.,
-                |s| self.elapsed - s),
+            hold: self.hold.map_or(0., |(_, duration)| duration.as_secs_f64()),
             pad: p,
             pos: self.pos,
             angle: self.angle,
@@ -383,7 +438,7 @@ impl Game {
             };
             self.grasp_unconfirmed = !self.carrying;
         } else {
-            if g.open_completed.load(Ordering::Acquire) != self.open_id {
+            if g.open_completed.load(Ordering::Acquire) == self.open_id {
                 self.deliveries += 1;
                 self.carrying = false;
                 self.grasp_unconfirmed = false;
@@ -391,7 +446,7 @@ impl Game {
                 if timeout { self.stop("开爪超时", g); }
                 return;
             }
-            g.open_requested.store(false, Ordering::Release);
+            g.cancel_open();
         }
         self.phase = Aim;
         self.brake();

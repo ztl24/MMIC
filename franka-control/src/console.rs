@@ -59,29 +59,45 @@ impl Drop for RawModeGuard {
     }
 }
 
-pub(crate) fn spawn_quit_listener(quit: Arc<AtomicBool>) -> JoinHandle<()> {
+pub(crate) struct Listener {
+    quit: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() && thread.join().is_err() {
+            eprintln!("终端监听线程异常退出");
+        }
+    }
+}
+
+pub(crate) fn spawn_quit_listener(quit: Arc<AtomicBool>) -> RobotResult<Listener> {
     spawn_listener(quit, |_| {})
 }
 
 pub(crate) fn spawn_listener(
     quit: Arc<AtomicBool>,
     mut on_event: impl FnMut(Event) + Send + 'static,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
+) -> RobotResult<Listener> {
+    let signal = quit.clone();
+    let thread = thread::Builder::new().name("console-input".into()).spawn(move || {
         while !quit.load(Ordering::Relaxed) {
             match event::poll(Duration::from_millis(10)) {
                 Ok(false) => continue,
-                Err(_) => break,
+                Err(e) => { eprintln!("终端事件轮询失败: {e}"); break; }
                 Ok(true) => match event::read() {
                     Ok(Event::Key(key)) if key.code == KeyCode::Esc
                             || matches!(key.code, KeyCode::Char('q' | 'Q'))
                             || (key.modifiers.contains(KeyModifiers::CONTROL)
                                 && matches!(key.code, KeyCode::Char('c' | 'C'))) => break,
                     Ok(event) => on_event(event),
-                    Err(_) => break,
+                    Err(e) => { eprintln!("终端输入读取失败: {e}"); break; }
                 },
             }
         }
         quit.store(true, Ordering::Release);
-    })
+    }).map_err(|e| crate::invalid(format!("无法创建终端监听线程: {e}")))?;
+    Ok(Listener { quit: signal, thread: Some(thread) })
 }

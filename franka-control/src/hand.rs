@@ -11,7 +11,7 @@ use franka_rust::{
 use serde::Serialize;
 use std::{
     io::{self, Read, Write},
-    net::{TcpStream, UdpSocket},
+    net::{TcpStream, ToSocketAddrs, UdpSocket},
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -26,17 +26,25 @@ pub(super) struct Hand {
 }
 
 impl Hand {
-    pub(super) fn connect(ip: &str) -> io::Result<Self> {
+    pub(super) fn connect(ip: &str, shared: &GripperShared) -> io::Result<Self> {
         let udp = UdpSocket::bind(("0.0.0.0", PORT_GRIPPER_UDP))
             .or_else(|_| UdpSocket::bind(("0.0.0.0", 0)))?;
         let udp_port = udp.local_addr()?.port();
-        let tcp = TcpStream::connect((ip, PORT_GRIPPER_COMMAND))?;
+        // Bound the wait when a session exits during initialization.
+        let cancelled = || shared.stop_requested.load(Ordering::Acquire);
+        let mut connection = Err(io::Error::other("no gripper address"));
+        for address in (ip, PORT_GRIPPER_COMMAND).to_socket_addrs()? {
+            if cancelled() { return Err(io::ErrorKind::Interrupted.into()); }
+            connection = TcpStream::connect_timeout(&address, super::CLOSING_TIMEOUT);
+            if connection.is_ok() { break; }
+        }
+        let tcp = connection?;
         tcp.set_nodelay(true)?;
         tcp.set_read_timeout(Some(Duration::from_millis(5)))?;
         tcp.set_write_timeout(Some(Duration::from_millis(100)))?;
         let mut hand = Self { tcp, _udp: udp, next_id: 0 };
         let data = ConnectData { version: FRANKA_GRIPPER_VERSION, udp_port };
-        if !hand.command(Command::Connect, data, || false)? {
+        if !hand.command(Command::Connect, data, cancelled)? {
             return Err(io::Error::other("hand rejected connection"));
         }
         Ok(hand)
@@ -55,10 +63,10 @@ impl Hand {
         self.command(Command::Grasp, data, || shared.stop_requested.load(Ordering::Acquire))
     }
 
-    pub(super) fn open_while_held(&mut self, shared: &GripperShared) -> io::Result<bool> {
+    pub(super) fn open_while_held(&mut self, shared: &GripperShared, id: u32) -> io::Result<bool> {
         let data = MoveData { width: GRIPPER_OPEN_WIDTH_M, speed: GRIPPER_OPEN_SPEED_M_S };
         let released = || {
-            !shared.open_requested.load(Ordering::Acquire)
+            shared.open_requested.load(Ordering::Acquire) != id
                 || shared.stop_requested.load(Ordering::Acquire)
         };
         let completed = self.command(Command::Move, data, released)?;
@@ -90,6 +98,7 @@ impl Hand {
         let deadline = Instant::now() + super::CLOSING_TIMEOUT;
         loop {
             if stop_id.is_none() && cancel() {
+                if cmd == Command::Connect { return Ok(false); }
                 stop_id = Some(self.send(Command::Stop, ())?);
             }
             if Instant::now() >= deadline {
@@ -111,14 +120,14 @@ impl Hand {
                 continue;
             }
             if size == HEADER {
-                size = u32::from_le_bytes(frame[6..10].try_into().unwrap()) as usize;
+                size = u32::from_le_bytes([frame[6], frame[7], frame[8], frame[9]]) as usize;
                 if !(HEADER + 2..=frame.len()).contains(&size) {
                     return Err(io::Error::other("invalid hand response size"));
                 }
                 continue;
             }
-            let response_cmd = u16::from_le_bytes(frame[0..2].try_into().unwrap());
-            let response_id = u32::from_le_bytes(frame[2..6].try_into().unwrap());
+            let response_cmd = u16::from_le_bytes([frame[0], frame[1]]);
+            let response_id = u32::from_le_bytes([frame[2], frame[3], frame[4], frame[5]]);
             let status: Status = bincode::deserialize(&frame[HEADER..HEADER + 2])
                 .map_err(io::Error::other)?;
             if Some(response_id) == stop_id && response_cmd == Command::Stop as u16 {
@@ -158,6 +167,52 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn cancelled_open_does_not_complete_or_fail_a_new_request() {
+        for stop_first in [true, false] {
+            let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let tcp = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+            let (mut peer, _) = server.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut hand = Hand {
+                tcp, _udp: UdpSocket::bind(("127.0.0.1", 0)).unwrap(), next_id: 0,
+            };
+            let grip = GripperShared::default();
+            let first = grip.request_open();
+            let second = std::thread::scope(|scope| {
+                let fake = scope.spawn(|| {
+                    let mut read = |expected: Command| {
+                        let mut frame = [0; HEADER];
+                        peer.read_exact(&mut frame).unwrap();
+                        let (cmd, id, size): (u16, u32, u32) = bincode::deserialize(&frame).unwrap();
+                        assert_eq!(cmd, expected as u16);
+                        peer.read_exact(&mut vec![0; size as usize - HEADER]).unwrap();
+                        id
+                    };
+                    let move_id = read(Command::Move);
+                    grip.cancel_open();
+                    let stop_id = read(Command::Stop);
+                    // Replacement arrives before either reply to the first move.
+                    let next = grip.request_open();
+                    let mut replies = [(Command::Stop, stop_id, 0_u16), (Command::Move, move_id, 2)];
+                    if !stop_first { replies.reverse(); }
+                    for (cmd, id, status) in replies {
+                        let bytes = bincode::serialize(&(cmd, id, 12_u32, status)).unwrap();
+                        peer.write_all(&bytes).unwrap();
+                    }
+                    next
+                });
+                assert!(!hand.open_while_held(&grip, first).unwrap());
+                fake.join().unwrap()
+            });
+            assert_ne!(first, second);
+            let reply = bincode::serialize(&(Command::Move, 3_u32, 12_u32, 0_u16)).unwrap();
+            peer.write_all(&reply).unwrap();
+            assert!(hand.open_while_held(&grip, second).unwrap());
+        }
+    }
+
+    #[test]
     fn grasp_reply_distinguishes_unsuccessful_from_faults() {
         // Simulate Franka Hand replies on loopback, including a retry over
         // the same socket after the fingers closed without a confirmed grasp.
@@ -175,10 +230,10 @@ mod tests {
         };
         reply(Command::Grasp, 1, 2);
         assert!(!hand.grasp(&grip).unwrap());
-        grip.open_requested.store(true, Ordering::Release);
+        let id = grip.request_open();
         reply(Command::Move, 2, 0);
-        assert!(hand.open_while_held(&grip).unwrap());
-        grip.open_requested.store(false, Ordering::Release);
+        assert!(hand.open_while_held(&grip, id).unwrap());
+        grip.cancel_open();
         reply(Command::Grasp, 3, 0);
         assert!(hand.grasp(&grip).unwrap());
         for (id, status) in [(4, 1), (5, 3), (6, 99)] {
